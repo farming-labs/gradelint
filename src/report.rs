@@ -80,5 +80,7 @@ fn check_json(result: &CheckResult) -> Value {
         "reward": reward,
         "passed": result.passed(),
         "message": result.describe(),
+        "answer_output": result.answer_output,
+        "grader_output": result.grader_output,
     })
 }

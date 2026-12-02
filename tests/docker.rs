@@ -207,4 +207,9 @@ fn json_report_carries_each_check() {
     );
     assert_eq!(checks[2]["outcome"], "reward");
     assert_eq!(checks[2]["expected_reward"], 0.0);
+
+    // The grader's own output explains why doing nothing earned 0.
+    let grader_output = checks[1]["grader_output"].as_str().unwrap();
+    assert!(grader_output.contains("1 failed"), "{grader_output}");
+    assert_eq!(checks[1]["answer_output"], "");
 }

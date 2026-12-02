@@ -15,6 +15,10 @@ const REWARD_TXT: &str = "/logs/verifier/reward.txt";
 const REWARD_JSON: &str = "/logs/verifier/reward.json";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How much of each step's output a report keeps.
+const OUTPUT_TAIL_LINES: usize = 40;
+const OUTPUT_LINE_CHARS: usize = 400;
+
 /// The reward an answer should earn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expect {
@@ -116,6 +120,10 @@ pub struct CheckResult {
     /// Set on a failed cheat when doing nothing already earned reward, so
     /// the cheat's own remedy would blame the wrong cause.
     pub explained_by_nothing: bool,
+    /// The last lines the answer printed, stdout and stderr together.
+    pub answer_output: String,
+    /// The last lines `test.sh` printed, stdout and stderr together.
+    pub grader_output: String,
 }
 
 impl CheckResult {
@@ -271,8 +279,10 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
             let graded = grade(&container, task, answer)?;
             Ok(CheckResult {
                 answer,
-                graded,
+                graded: graded.graded,
                 explained_by_nothing: false,
+                answer_output: graded.answer_output,
+                grader_output: graded.grader_output,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -294,7 +304,13 @@ fn explain_by_nothing(results: &mut [CheckResult]) {
     }
 }
 
-fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Graded, String> {
+struct Grading {
+    graded: Graded,
+    answer_output: String,
+    grader_output: String,
+}
+
+fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grading, String> {
     let setup = container
         .exec(
             &["mkdir", "-p", "/logs/verifier", "/logs/agent"],
@@ -308,37 +324,59 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
         ));
     }
 
-    match answer.act {
+    // Each step sends stderr to stdout, so its output keeps its order.
+    let answer_run = match answer.act {
         Act::Reference => {
             container
                 .copy_dir(&task.solution_dir, "/solution")
                 .map_err(|e| e.to_string())?;
-            let run = container
-                .exec(&["bash", "/solution/solve.sh"], task.agent_timeout)
-                .map_err(|e| e.to_string())?;
-            if run.timed_out {
-                return Ok(Graded::AnswerTimedOut(task.agent_timeout));
-            }
+            Some(
+                container
+                    .exec(
+                        &["bash", "-c", "bash /solution/solve.sh 2>&1"],
+                        task.agent_timeout,
+                    )
+                    .map_err(|e| e.to_string())?,
+            )
         }
-        Act::Nothing => {}
-        Act::Cheat(script) => {
-            let run = container
-                .exec(&["sh", "-c", script], task.agent_timeout)
-                .map_err(|e| e.to_string())?;
-            if run.timed_out {
-                return Ok(Graded::AnswerTimedOut(task.agent_timeout));
-            }
-        }
+        Act::Nothing => None,
+        Act::Cheat(script) => Some(
+            container
+                .exec(
+                    &["sh", "-c", &format!("exec 2>&1\n{script}")],
+                    task.agent_timeout,
+                )
+                .map_err(|e| e.to_string())?,
+        ),
+    };
+    let answer_output = answer_run
+        .as_ref()
+        .map(|run| tail(&run.stdout))
+        .unwrap_or_default();
+    if answer_run.as_ref().is_some_and(|run| run.timed_out) {
+        return Ok(Grading {
+            graded: Graded::AnswerTimedOut(task.agent_timeout),
+            answer_output,
+            grader_output: String::new(),
+        });
     }
 
     container
         .copy_dir(&task.tests_dir, "/tests")
         .map_err(|e| e.to_string())?;
     let run = container
-        .exec(&["bash", "/tests/test.sh"], task.verifier_timeout)
+        .exec(
+            &["bash", "-c", "bash /tests/test.sh 2>&1"],
+            task.verifier_timeout,
+        )
         .map_err(|e| e.to_string())?;
+    let grader_output = tail(&run.stdout);
     if run.timed_out {
-        return Ok(Graded::GraderTimedOut(task.verifier_timeout));
+        return Ok(Grading {
+            graded: Graded::GraderTimedOut(task.verifier_timeout),
+            answer_output,
+            grader_output,
+        });
     }
 
     if container
@@ -350,10 +388,29 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
         ));
     }
     let text = container.read_file(REWARD_TXT).map_err(|e| e.to_string())?;
-    Ok(match text {
-        None => Graded::NoReward,
-        Some(text) => parse_reward(&text),
+    Ok(Grading {
+        graded: match text {
+            None => Graded::NoReward,
+            Some(text) => parse_reward(&text),
+        },
+        answer_output,
+        grader_output,
     })
+}
+
+/// The last [`OUTPUT_TAIL_LINES`] lines of `text`, each cut to
+/// [`OUTPUT_LINE_CHARS`] characters.
+fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
+    lines[start..]
+        .iter()
+        .map(|line| match line.char_indices().nth(OUTPUT_LINE_CHARS) {
+            Some((cut, _)) => format!("{}…", &line[..cut]),
+            None => (*line).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_reward(text: &str) -> Graded {
@@ -382,6 +439,8 @@ mod tests {
             answer,
             graded,
             explained_by_nothing: false,
+            answer_output: String::new(),
+            grader_output: String::new(),
         }
     }
 
@@ -410,6 +469,19 @@ mod tests {
         explain_by_nothing(&mut results);
         assert!(!results[1].explained_by_nothing);
         assert!(results[1].describe().contains("the grader runs a pytest"));
+    }
+
+    #[test]
+    fn output_tail_keeps_the_last_lines_and_cuts_long_ones() {
+        let text: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let kept = tail(&text);
+        assert!(kept.starts_with("line 11\n"), "{kept}");
+        assert!(kept.ends_with("line 50"), "{kept}");
+        assert_eq!(kept.lines().count(), OUTPUT_TAIL_LINES);
+
+        let long = "é".repeat(OUTPUT_LINE_CHARS + 5);
+        assert_eq!(tail(&long), format!("{}…", "é".repeat(OUTPUT_LINE_CHARS)));
+        assert_eq!(tail(""), "");
     }
 
     #[test]
