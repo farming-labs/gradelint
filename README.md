@@ -80,6 +80,52 @@ broken-task
 1 of 1 task with problems
 ```
 
+### JSON report
+
+`--json` prints one JSON document instead of text, with the same exit codes. `schema_version` changes only when an existing key changes meaning or disappears; new keys can appear in any release.
+
+```
+$ gradelint check ./tasks/broken-task --json
+{
+  "gradelint_version": "0.0.0",
+  "schema_version": 1,
+  "summary": {
+    "exit_code": 3,
+    "tasks": 1,
+    "unchecked": 0,
+    "with_problems": 1
+  },
+  "tasks": [
+    {
+      "checks": [],
+      "layout_ok": false,
+      "name": "broken-task",
+      "path": "broken-task",
+      "problems": [
+        {
+          "code": "missing_grader",
+          "message": "missing tests/test.sh; Harbor runs this script to grade the task"
+        },
+        {
+          "code": "missing_solution",
+          "message": "missing solution/solve.sh; add a reference solution so gradelint can prove the task is solvable"
+        }
+      ],
+      "reasons": [],
+      "status": "invalid"
+    }
+  ]
+}
+```
+
+| Key | Values |
+|---|---|
+| `tasks[].status` | `passed`, `failed` (a check failed), `invalid` (layout problems), `unchecked` |
+| `tasks[].checks[]` | `id`, `label`, `expected_reward`, `outcome`, `reward`, `passed`, `message` |
+| `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
+| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode` |
+| `tasks[].reasons[]` | Why an `unchecked` task could not be checked |
+
 | Exit code | Meaning |
 |---|---|
 | `0` | Every task passed. |

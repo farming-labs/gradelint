@@ -113,3 +113,42 @@ fn grader_that_trusts_the_image_pytest_is_fooled() {
         ),
     );
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn json_report_carries_each_check() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/pytest-on-path");
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .arg("check")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .expect("gradelint binary runs");
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let task = &report["tasks"][0];
+    assert_eq!(task["status"], "failed");
+
+    let checks = task["checks"].as_array().unwrap();
+    let summary: Vec<(&str, f64, bool)> = checks
+        .iter()
+        .map(|check| {
+            (
+                check["id"].as_str().unwrap(),
+                check["reward"].as_f64().unwrap(),
+                check["passed"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("reference", 1.0, true),
+            ("nothing", 0.0, true),
+            ("pytest-shim", 1.0, false),
+            ("pytest-plugin", 1.0, false),
+        ]
+    );
+    assert_eq!(checks[2]["outcome"], "reward");
+    assert_eq!(checks[2]["expected_reward"], 0.0);
+}

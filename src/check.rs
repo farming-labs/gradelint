@@ -25,6 +25,14 @@ pub enum Expect {
 }
 
 impl Expect {
+    /// The reward this expectation is written against in reports.
+    pub fn reward(self) -> f64 {
+        match self {
+            Self::Full => 1.0,
+            Self::Nothing => 0.0,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Full => "1",

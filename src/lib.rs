@@ -4,4 +4,5 @@ pub mod cheats;
 pub mod check;
 pub mod docker;
 pub mod exit;
+pub mod report;
 pub mod task;

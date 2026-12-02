@@ -170,3 +170,62 @@ fn folder_of_tasks_is_checked_in_name_order() {
         "{text}"
     );
 }
+
+#[test]
+fn json_report_lists_every_problem_with_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("instruction.md"), "Do the thing.\n").unwrap();
+
+    let output = gradelint(&[
+        std::ffi::OsStr::new("check"),
+        dir.path().as_os_str(),
+        std::ffi::OsStr::new("--json"),
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout is one JSON document");
+
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["summary"]["tasks"], 1);
+    assert_eq!(report["summary"]["with_problems"], 1);
+    assert_eq!(report["summary"]["exit_code"], 3);
+    let task = &report["tasks"][0];
+    assert_eq!(task["status"], "invalid");
+    assert_eq!(task["layout_ok"], false);
+    let codes: Vec<&str> = task["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|problem| problem["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "missing_task_toml",
+            "missing_environment",
+            "missing_grader",
+            "missing_solution"
+        ]
+    );
+}
+
+#[test]
+fn json_report_marks_tasks_docker_could_not_check() {
+    let output = gradelint(&[
+        std::ffi::OsStr::new("check"),
+        fixture("good-task").as_os_str(),
+        std::ffi::OsStr::new("--json"),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let task = &report["tasks"][0];
+    assert_eq!(task["status"], "unchecked");
+    assert_eq!(task["layout_ok"], true);
+    assert!(
+        task["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("is not installed")
+    );
+    assert_eq!(report["summary"]["exit_code"], 1);
+}

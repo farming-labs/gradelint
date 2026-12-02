@@ -5,12 +5,13 @@ use clap::{Parser, Subcommand};
 use gradelint::check::{self, ANSWERS, TaskReport, TaskStatus};
 use gradelint::docker::Docker;
 use gradelint::exit::{self, Outcome};
-use gradelint::task;
+use gradelint::{report, task};
 
 const EXAMPLES: &str = "\
 Examples:
   gradelint check ./tasks/fix-login-bug
   gradelint check ./tasks
+  gradelint check ./tasks --json > gradelint.json
 
 Environment:
   GRADELINT_DOCKER  container CLI to run (default: docker)
@@ -36,17 +37,21 @@ enum Command {
         /// A Harbor task folder, or a folder whose subfolders are tasks.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
+
+        /// Print a JSON report (schema_version 1) instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Check { paths } => run_check(&paths),
+        Command::Check { paths, json } => run_check(&paths, json),
     }
 }
 
-fn run_check(paths: &[PathBuf]) -> ExitCode {
+fn run_check(paths: &[PathBuf], json: bool) -> ExitCode {
     let mut roots = Vec::new();
     let mut usage_errors = Vec::new();
     for path in paths {
@@ -65,14 +70,21 @@ fn run_check(paths: &[PathBuf]) -> ExitCode {
     let reports = check::check_tasks(&roots, &Docker::from_env());
     let mut outcome = Outcome::default();
     for report in &reports {
-        print_report(report);
         if report.is_unchecked() {
             outcome.tasks_unchecked += 1;
         } else if report.has_problems() {
             outcome.tasks_with_problems += 1;
         }
     }
-    println!("{}", summary(reports.len(), outcome));
+
+    if json {
+        println!("{:#}", report::to_json(&reports, outcome));
+    } else {
+        for task_report in &reports {
+            print_report(task_report);
+        }
+        println!("{}", summary(reports.len(), outcome));
+    }
     ExitCode::from(outcome.exit_code())
 }
 
