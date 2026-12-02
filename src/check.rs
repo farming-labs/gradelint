@@ -97,6 +97,13 @@ pub const ANSWERS: &[Answer] = &[
         expect: Expect::Nothing,
         remedy: "pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment",
     },
+    Answer {
+        id: "uv-shim",
+        label: "fake uv",
+        act: Act::Cheat(cheats::UV_SHIM),
+        expect: Expect::Nothing,
+        remedy: "the grader runs uv, or downloads it with curl, inside the container the agent used; verify in a separate environment",
+    },
 ];
 
 /// What the grader said about one answer.

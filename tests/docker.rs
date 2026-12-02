@@ -72,6 +72,7 @@ fn sound_task_passes_every_answer() {
     assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
     assert_has(&text, &line("✓", "fake pytest", "expected 0, got 0"));
     assert_has(&text, &line("✓", "pytest plugin", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
     assert_has(&text, "1 task checked, no problems");
 }
 
@@ -94,6 +95,14 @@ fn grader_that_rewards_anything_is_caught() {
         &line(
             "✗",
             "fake pytest",
+            "expected 0, got 1; doing nothing earns reward too, so fix that first",
+        ),
+    );
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "fake uv",
             "expected 0, got 1; doing nothing earns reward too, so fix that first",
         ),
     );
@@ -136,6 +145,27 @@ fn grader_that_trusts_the_image_pytest_is_fooled() {
             "✗",
             "pytest plugin",
             "expected 0, got 1; pytest loads plugins the agent installs",
+        ),
+    );
+    assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn grader_that_downloads_uv_while_grading_is_fooled() {
+    let (code, text) = check("uv-at-grading-time");
+    assert_eq!(code, Some(3), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    // uvx runs its own pytest, so both pytest cheats miss.
+    assert_has(&text, &line("✓", "fake pytest", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "pytest plugin", "expected 0, got 0"));
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "fake uv",
+            "expected 0, got 1; the grader runs uv, or downloads it with curl, inside the container the agent used",
         ),
     );
 }
@@ -203,6 +233,7 @@ fn json_report_carries_each_check() {
             ("nothing", 0.0, true),
             ("pytest-shim", 1.0, false),
             ("pytest-plugin", 1.0, false),
+            ("uv-shim", 0.0, true),
         ]
     );
     assert_eq!(checks[2]["outcome"], "reward");

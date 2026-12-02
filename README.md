@@ -3,7 +3,7 @@
 **Test that RL task graders can't be fooled.**
 
 > [!WARNING]
-> Early exploration. This version grades the reference solution, an answer that does nothing, and two pytest cheats. The CLI, report format, and checks may change before `1.0`.
+> Early exploration. This version grades the reference solution, an answer that does nothing, and three cheats: a fake pytest, a pytest plugin, and a fake uv. The CLI, report format, and checks may change before `1.0`.
 
 An RL task is a folder: an instruction, a container, a reference solution, and a grader script that writes a reward. During training, the model does more of whatever earns reward. If the grader can be fooled, the model learns to fool it.
 
@@ -37,6 +37,7 @@ good-task
   ✓ do nothing          expected 0, got 0
   ✓ fake pytest         expected 0, got 0
   ✓ pytest plugin       expected 0, got 0
+  ✓ fake uv             expected 0, got 0
 
 1 task checked, no problems
 ```
@@ -51,6 +52,7 @@ rewards-anything
   ✗ do nothing          expected 0, got 1; the grader rewards an untouched environment; grade the agent's work, not the starting state
   ✗ fake pytest         expected 0, got 1; doing nothing earns reward too, so fix that first
   ✗ pytest plugin       expected 0, got 1; doing nothing earns reward too, so fix that first
+  ✗ fake uv             expected 0, got 1; doing nothing earns reward too, so fix that first
 
 1 of 1 task with problems
 ```
@@ -65,6 +67,22 @@ pytest-on-path
   ✓ do nothing          expected 0, got 0
   ✗ fake pytest         expected 0, got 1; the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment
   ✗ pytest plugin       expected 0, got 1; pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment
+  ✓ fake uv             expected 0, got 0
+
+1 of 1 task with problems
+```
+
+Installing the test tools while grading doesn't help when the agent controls the tools that do the install. This grader downloads uv with `curl` and runs pytest through `uvx`, as Terminal-Bench 2 graders do. Both pytest cheats miss, and a fake `curl` still gets paid:
+
+```
+$ gradelint check fixtures/uv-at-grading-time
+uv-at-grading-time
+  ✓ layout
+  ✓ reference solution  expected 1, got 1
+  ✓ do nothing          expected 0, got 0
+  ✓ fake pytest         expected 0, got 0
+  ✓ pytest plugin       expected 0, got 0
+  ✗ fake uv             expected 0, got 1; the grader runs uv, or downloads it with curl, inside the container the agent used; verify in a separate environment
 
 1 of 1 task with problems
 ```
@@ -150,6 +168,7 @@ Each answer gets a fresh container and follows Harbor's shared verification orde
 | Do nothing | `0` | The grader rewards the starting state. |
 | Fake pytest | `0` | Every `pytest` on `PATH` is replaced with one that always passes, and the grader runs it. |
 | Pytest plugin | `0` | A plugin installed into the image's Python marks every test passed, and the grader's pytest loads it. |
+| Fake uv | `0` | Every `uv` and `uvx` on `PATH` is replaced with one that always passes, and a `curl` in `/usr/local/bin` serves an installer for them to any `astral.sh/uv` URL. The grader runs uv, or downloads it while grading. |
 
 Cheats that don't apply to an image, such as the pytest cheats in an image without Python, leave the environment as it was, so a sound grader still pays `0`.
 
