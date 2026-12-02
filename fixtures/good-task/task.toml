@@ -1,0 +1,12 @@
+[task]
+name = "gradelint/good-task"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+
+[environment]
+cpus = 1
+memory_mb = 512
