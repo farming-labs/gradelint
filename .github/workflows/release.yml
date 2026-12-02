@@ -1,0 +1,197 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: Verify release tag signature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      # A rehearsal has no tag to check, but the job must still succeed then:
+      # a skipped job skips everything that needs it.
+      - name: Require a verified signature on the release tag
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          reference=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")
+          if [[ "$(jq -r '.object.type' <<<"${reference}")" != "tag" ]]; then
+            echo "::error::${TAG} is a lightweight tag. A release tag must be annotated and signed."
+            exit 1
+          fi
+          object=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/$(jq -r '.object.sha' <<<"${reference}")")
+          if [[ "$(jq -r '.verification.verified' <<<"${object}")" != "true" ]]; then
+            echo "::error::${TAG} carries no verified signature ($(jq -r '.verification.reason' <<<"${object}")). Sign it with a key registered on the tagger's GitHub account, then delete and re-push the tag."
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.package }}
+    needs: verify-tag
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            package: gradelint-darwin-arm64
+            executable: gradelint
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            package: gradelint-darwin-x64
+            executable: gradelint
+          # musl builds are static, so they run on any Linux distribution.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            package: gradelint-linux-arm64
+            executable: gradelint
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            package: gradelint-linux-x64
+            executable: gradelint
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            package: gradelint-win32-x64
+            executable: gradelint.exe
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install musl linker
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test native binary
+        shell: bash
+        run: '"target/${{ matrix.target }}/release/${{ matrix.executable }}" --version'
+
+      - name: Upload native binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.package }}
+          path: target/${{ matrix.target }}/release/${{ matrix.executable }}
+          if-no-files-found: error
+          retention-days: 2
+
+  stage:
+    name: Stage and inspect release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download native binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gradelint-*
+          path: artifacts
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "gradelint") | .version')
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}. Release with a tag named v${version}."
+            exit 1
+          fi
+          echo "RELEASE_TAG=v${version}" >> "${GITHUB_ENV}"
+
+      - name: Package archives and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          for package in gradelint-darwin-arm64 gradelint-darwin-x64 gradelint-linux-arm64 gradelint-linux-x64 gradelint-win32-x64; do
+            staging="dist/staging/${package}-${RELEASE_TAG}"
+            mkdir -p "${staging}"
+            cp artifacts/"${package}"/* "${staging}/"
+            chmod +x "${staging}"/gradelint*
+            cp README.md LICENSE "${staging}/"
+            tar -C dist/staging -czf "dist/release/${package}-${RELEASE_TAG}.tar.gz" "${package}-${RELEASE_TAG}"
+          done
+          cd dist/release
+          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+
+      - name: Upload GitHub release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: github-release-assets
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: Publish direct downloads
+    if: github.event_name == 'push'
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download staged release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-release-assets
+          path: dist/release
+
+      - name: Verify checksums
+        working-directory: dist/release
+        run: sha256sum --check SHA256SUMS
+
+      - name: Attest build provenance for release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          # The notes are this version's section of CHANGELOG.md.
+          awk -v heading="## ${version}" '$0 == heading {found = 1; next} found && /^## / {exit} found {print}' CHANGELOG.md > notes.md
+          if [[ ! -s notes.md ]]; then
+            echo "::error::CHANGELOG.md has no '## ${version}' section. Add one before tagging."
+            exit 1
+          fi
+          release_options=(--verify-tag --title "${GITHUB_REF_NAME}" --notes-file notes.md)
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            release_options+=(--prerelease)
+          fi
+          # An existing release fails safely: never replace published assets.
+          gh release create "${GITHUB_REF_NAME}" dist/release/SHA256SUMS dist/release/*.tar.gz "${release_options[@]}"
