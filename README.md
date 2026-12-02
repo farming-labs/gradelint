@@ -140,7 +140,7 @@ $ gradelint check ./tasks/broken-task --json
 |---|---|
 | `tasks[].status` | `passed`, `failed` (a check failed), `invalid` (layout problems), `unchecked` |
 | `tasks[].checks[]` | `id`, `label`, `expected_reward`, `outcome`, `reward`, `passed`, `message` |
-| `tasks[].checks[].answer_output`, `grader_output` | The last 40 lines the answer and `test.sh` printed, stdout and stderr together. Empty when the step did not run or printed nothing. |
+| `tasks[].checks[].answer_output`, `grader_output` | The last 200 lines the answer and `test.sh` printed, stdout and stderr together. Empty when the step did not run or printed nothing. |
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
 | `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode` |
 | `tasks[].reasons[]` | Why an `unchecked` task could not be checked |

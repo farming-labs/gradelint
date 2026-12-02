@@ -16,7 +16,7 @@ const REWARD_JSON: &str = "/logs/verifier/reward.json";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How much of each step's output a report keeps.
-const OUTPUT_TAIL_LINES: usize = 40;
+const OUTPUT_TAIL_LINES: usize = 200;
 const OUTPUT_LINE_CHARS: usize = 400;
 
 /// The reward an answer should earn.
@@ -480,10 +480,11 @@ mod tests {
 
     #[test]
     fn output_tail_keeps_the_last_lines_and_cuts_long_ones() {
-        let text: String = (1..=50).map(|n| format!("line {n}\n")).collect();
+        let total = OUTPUT_TAIL_LINES + 10;
+        let text: String = (1..=total).map(|n| format!("line {n}\n")).collect();
         let kept = tail(&text);
         assert!(kept.starts_with("line 11\n"), "{kept}");
-        assert!(kept.ends_with("line 50"), "{kept}");
+        assert!(kept.ends_with(&format!("line {total}")), "{kept}");
         assert_eq!(kept.lines().count(), OUTPUT_TAIL_LINES);
 
         let long = "é".repeat(OUTPUT_LINE_CHARS + 5);
