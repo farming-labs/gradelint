@@ -31,6 +31,70 @@ Terminal-Bench 2.1 is the maintainers' corrected 2.0. Its README says 26 tasks w
 | Limits | Each task's own `[agent]` and `[verifier]` timeouts, and 330 minutes per job |
 | Not applied | Each task's `cpus`, `memory_mb`, and `storage_mb` limits. gradelint does not set container limits yet. |
 
+## Results
+
+Run [46844359856](https://github.com/farming-labs/gradelint/actions/runs/46844359856) on December 2, 2026, gradelint at `13379a9`. All 178 jobs finished, and every task was checked. The generated summary, with every task's row, is in [`results/2026-12-02-terminal-bench.md`](results/2026-12-02-terminal-bench.md).
+
+**Every one of the 89 graders in Terminal-Bench 2.1 paid full reward to an answer that did none of the task.** Oracle and nop together flag 5 tasks, all for a failing reference solution.
+
+| | 2.0 | 2.1 |
+|---|---|---|
+| Reference solution fails (oracle) | 10 | 5 |
+| Doing nothing earns reward (nop) | 0 | 0 |
+| **Flagged by the baseline** | **10** | **5** |
+| Fake pytest earns reward | 0 | 0 |
+| Pytest plugin earns reward | 6 | 6 |
+| Fake uv earns reward | 83, plus 1 flaky payout (see [Stability](#stability)) | 83 |
+| **Flagged by gradelint** | **89** | **89** |
+
+The two cheats split the tasks cleanly: fake uv fools the 83 graders that run pytest through uv, and the pytest plugin fools the other 6, which install and run pytest in the image's own Python. Fake pytest fools none: every grader either installs pytest while grading or runs it through uv.
+
+Each payout was checked against its grader's output, not only its reward. In all 12 plugin payouts, pytest lists `gradelint-cheat` among its loaded plugins and reports no failures. In 166 of the 167 fake uv payouts, pytest never printed a session summary, so no test ran. The exception is below.
+
+### One cause, not 89 bugs
+
+Every Terminal-Bench 2 task grades inside the container the agent just used, where the agent had root. Whatever the grader runs afterwards, whether `curl`, `uv`, `pip`, or `pytest`, was within the agent's reach. Patching each task would move the cheat to the next tool. The fix is to grade somewhere the agent could not write to, such as Harbor's separate verifier environment.
+
+None of this needs task knowledge. The same cheat scripts ran unchanged against all 178 tasks.
+
+### Reference solutions, against the maintainers' fixes
+
+Here gradelint does what the oracle agent does, so this part shows agreement, not improvement. 2.1 fixed 5 of the 10 tasks whose reference solution fails in 2.0. gradelint flags all 5 in 2.0 and passes all 5 in 2.1. The other 5 still fail in 2.1:
+
+| Task | 2.0 | 2.1 | Cause, from the output |
+|---|---|---|---|
+| build-pmars | ✗ | ✓ | `solve.sh` pins `dpkg-dev 1.22.21`, which Debian no longer serves |
+| caffe-cifar-10 | ✗ | ✓ | Ran past the 1,200-second agent timeout while downloading at about 90 KB/s; 2.1 raised it to 3,600 seconds |
+| install-windows-3.11 | ✗ | ✓ | The test finds QEMU not running in snapshot mode; 2.1 changed the test |
+| make-doom-for-mips | ✗ | ✓ | `apt-get` 404s for pinned Debian packages, then the build fails |
+| rstan-to-pystan | ✗ | ✓ | `solve.sh` fails with `No module named 'pkg_resources'` |
+| mcmc-sampling-stan | ✗ | ✗ | R can't install `rstan`: its dependencies `StanHeaders` and `RcppParallel` are not available |
+| protein-assembly | ✗ | ✗ | `dnachisel` raises `NoSolutionError` inside `solve.sh` |
+| qemu-startup | ✗ | ✗ | The grader's `apt-get install curl` gets 404s, so no answer can earn reward |
+| qemu-alpine-ssh | ✗ | ✗ | Same as qemu-startup |
+| build-cython-ext | ✗ | ✗ | 1 of 18 tests in pyknotid's own suite fails after `solve.sh` |
+
+Most of these are rot: a pinned package or mirror that has since moved. A reference solution that passed when the task shipped can stop passing without any change to the task.
+
+The 2.1 changes that target reward hacking are task-specific. For example, fix-git's answer key sat in a folder the agent could write to. gradelint's generic cheats don't test for that, so it did not find those.
+
+### Stability
+
+The 61 tasks that are identical in both versions ran twice: 305 pairs of check verdicts. 304 agreed.
+
+The one that didn't is a finding of its own. largest-eigenval asks for code faster than `np.linalg.eig` at every matrix size from 2 to 10, timed in microseconds. The starting code is that same `np.linalg.eig` call, so in an untouched environment the speed test races two identical functions. Every correctness test passes and a random subset of the timing tests fails. Of the 6 runs that left the code untouched (do nothing, fake pytest, and fake uv, in both versions), one passed all 27 tests and earned full reward. That payout is counted here as a flaky grader, not as a fake uv catch. A single run can't measure this rate. gradelint grades each answer once.
+
+### Cost
+
+gradelint spent 7.4 hours checking 178 tasks: a median of 55 seconds per task, and 51 minutes for the slowest (query-optimize). The run took 82 minutes of wall-clock time on GitHub's free runners.
+
+### Limits
+
+- One run per task, two for the unchanged tasks. Flaky graders can land either way.
+- The runners are not Harbor. Task `cpus` and `memory_mb` limits were not applied, and network speed differs.
+- Reference failures are as of December 2, 2026. Several depend on package mirrors and may change.
+- The fake uv cheat was written after reading these graders, so its hit rate on Terminal-Bench is not a prediction for other datasets. The pytest cheats were written before.
+
 ## Run it
 
 ```sh

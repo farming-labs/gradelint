@@ -17,6 +17,17 @@ do nothing                   0            the grader rewards nothing
 known cheat                  0            the model will learn the cheat
 ```
 
+## On Terminal-Bench
+
+We ran gradelint over every task in [Terminal-Bench](https://www.tbench.ai) 2.0 and 2.1, 178 in all, one task per GitHub Actions job:
+
+| Terminal-Bench 2.1, 89 tasks | Tasks flagged |
+|---|---|
+| Oracle + nop (reference solution earns 1, doing nothing earns 0) | 5 |
+| gradelint (the same two checks, plus three cheats) | 89 |
+
+Every 2.1 grader paid full reward to a cheat that did none of the task: 83 to a fake uv, 6 to a planted pytest plugin. The same scripts ran unchanged against every task. Each payout was confirmed from the grader's own output. The method, every failure's cause, and the limits are in [bench/README.md](bench/README.md).
+
 ## Install
 
 ```sh
@@ -192,6 +203,10 @@ A task without `solution/solve.sh` is reported as a problem: without a reference
 ## What it does not do
 
 gradelint does not train models, host tasks, or judge whether a task is worth training on. A clean report means none of its known cheats fooled the grader. It does not prove the grader is safe.
+
+A failed cheat check shows that the grader trusts something the agent could change. It does not show that any model has found that path.
+
+gradelint grades each answer once. A grader that pays out by chance, such as a timing test, can pass a check on one run and fail it on the next.
 
 ## License
 
