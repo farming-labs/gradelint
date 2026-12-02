@@ -257,7 +257,10 @@ fn problems_status(problems: Vec<Problem>) -> TaskStatus {
 fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> {
     let image = match &task.environment {
         Environment::Dockerfile { context } => docker.build(context).map_err(|e| e.to_string())?,
-        Environment::Image(image) => image.clone(),
+        Environment::Image(image) => {
+            docker.ensure_image(image).map_err(|e| e.to_string())?;
+            image.clone()
+        }
     };
     let mut results = ANSWERS
         .iter()

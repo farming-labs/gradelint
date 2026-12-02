@@ -137,7 +137,7 @@ $ gradelint check ./tasks/broken-task --json
 
 Each answer gets a fresh container and follows Harbor's shared verification order:
 
-1. Start a container from `environment/Dockerfile` or `[environment] docker_image`.
+1. Start a container from `environment/Dockerfile`, or from `[environment] docker_image`, which is pulled first when it isn't local. Builds and pulls each get 30 minutes.
 2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
 3. Copy `tests/` to `/tests` and run `test.sh`.
 4. Read `/logs/verifier/reward.txt` and compare it with the reward the answer should earn.

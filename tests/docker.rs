@@ -1,6 +1,7 @@
 //! Grading tests against a real Docker daemon. They are ignored by default
 //! because they build images; CI runs them with `--include-ignored`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -10,9 +11,13 @@ fn check(fixture: &str) -> (Option<i32>, String) {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join(fixture);
+    check_path(&path)
+}
+
+fn check_path(path: &Path) -> (Option<i32>, String) {
     let output: Output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
         .arg("check")
-        .arg(&path)
+        .arg(path)
         .output()
         .expect("gradelint binary runs");
     let text = format!(
@@ -31,6 +36,27 @@ fn line(mark: &str, label: &str, rest: &str) -> String {
         .max()
         .unwrap();
     format!("{mark} {label:<width$}  {rest}")
+}
+
+/// Writes a task that runs the prebuilt `image` and earns reward when
+/// `/tmp/solved` exists.
+fn write_image_task(dir: &Path, image: &str) {
+    for sub in ["solution", "tests"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    fs::write(dir.join("instruction.md"), "Create /tmp/solved.\n").unwrap();
+    fs::write(
+        dir.join("task.toml"),
+        format!("[environment]\ndocker_image = \"{image}\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("solution/solve.sh"), "touch /tmp/solved\n").unwrap();
+    fs::write(
+        dir.join("tests/test.sh"),
+        "mkdir -p /logs/verifier\n\
+         if [ -f /tmp/solved ]; then echo 1; else echo 0; fi > /logs/verifier/reward.txt\n",
+    )
+    .unwrap();
 }
 
 fn assert_has(text: &str, expected: &str) {
@@ -111,6 +137,36 @@ fn grader_that_trusts_the_image_pytest_is_fooled() {
             "pytest plugin",
             "expected 0, got 1; pytest loads plugins the agent installs",
         ),
+    );
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn prebuilt_image_is_pulled_and_graded() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = dir.path().join("prebuilt");
+    write_image_task(&task, "debian:bookworm-slim");
+    let (code, text) = check_path(&task);
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn missing_prebuilt_image_is_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = dir.path().join("missing-image");
+    write_image_task(&task, "gradelint-no-such-image:missing");
+    let (code, text) = check_path(&task);
+    assert_eq!(code, Some(1), "{text}");
+    assert_has(
+        &text,
+        "- not checked: could not pull gradelint-no-such-image:missing: ",
+    );
+    assert_has(
+        &text,
+        "; check [environment] docker_image and that Docker can reach its registry",
     );
 }
 

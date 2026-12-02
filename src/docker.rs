@@ -17,6 +17,7 @@ pub const PROGRAM_ENV: &str = "GRADELINT_DOCKER";
 
 const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Keeps a container alive between `docker exec` calls. It is removed when
@@ -117,6 +118,33 @@ impl Docker {
             )));
         }
         Ok(image.to_string())
+    }
+
+    /// Pulls `image` unless it is already local. `docker run` would pull it
+    /// too, but under the one-minute start timeout, which a large image
+    /// outlasts.
+    pub fn ensure_image(&self, image: &str) -> Result<(), Error> {
+        let local = self.run(
+            &["image", "inspect", "--format", "{{.Id}}", image],
+            QUICK_TIMEOUT,
+        )?;
+        if local.success() {
+            return Ok(());
+        }
+        let output = self.run(&["pull", "--quiet", image], PULL_TIMEOUT)?;
+        if output.timed_out {
+            return Err(Error::new(format!(
+                "could not pull {image} within {} minutes; check that Docker can reach its registry",
+                PULL_TIMEOUT.as_secs() / 60
+            )));
+        }
+        if !output.success() {
+            return Err(Error::new(format!(
+                "could not pull {image}: {}; check [environment] docker_image and that Docker can reach its registry",
+                last_line(&output.stderr)
+            )));
+        }
+        Ok(())
     }
 
     /// Starts a container from `image` that stays up until it is dropped.
