@@ -1,0 +1,12 @@
+{
+  "terminal-bench-2.0": {
+    "repository": "https://github.com/harbor-framework/terminal-bench-2",
+    "commit": "2fd12b88aafdd04a52c298e3940bcb189f9766d6",
+    "tasks_dir": "."
+  },
+  "terminal-bench-2.1": {
+    "repository": "https://github.com/harbor-framework/terminal-bench-2-1",
+    "commit": "12b7565679ce5006230b820666353673a133db93",
+    "tasks_dir": "tasks"
+  }
+}

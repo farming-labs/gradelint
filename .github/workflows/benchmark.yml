@@ -1,0 +1,134 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      datasets:
+        description: Datasets from bench/datasets.json, comma-separated (empty runs all)
+        required: false
+        default: ""
+      tasks:
+        description: Task names, comma-separated (empty runs every task)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: List the tasks to check
+        id: plan
+        env:
+          DATASETS: ${{ inputs.datasets }}
+          TASKS: ${{ inputs.tasks }}
+        run: python3 bench/bench.py plan --datasets "$DATASETS" --tasks "$TASKS" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build gradelint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gradelint
+          path: target/release/gradelint
+          if-no-files-found: error
+
+  check:
+    name: ${{ matrix.dataset }} / ${{ matrix.task }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download gradelint
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gradelint
+          path: bin
+
+      - name: Free disk space for task images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force
+          df -h /
+
+      - name: Check the task
+        timeout-minutes: 330
+        env:
+          GRADELINT: ${{ github.workspace }}/bin/gradelint
+          DATASET: ${{ matrix.dataset }}
+          TASK: ${{ matrix.task }}
+        run: |
+          chmod +x "$GRADELINT"
+          python3 bench/bench.py run "$DATASET" "$TASK" "result/$DATASET/$TASK"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ matrix.dataset }}-${{ matrix.task }}
+          path: result
+          if-no-files-found: warn
+
+  summarize:
+    name: Summarize
+    needs: [plan, check]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download every result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: results
+
+      - name: Write the summary
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          printf '%s' "$MATRIX" > plan.json
+          python3 bench/bench.py summarize results summary --plan plan.json > /dev/null
+          cat summary/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the summary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-summary
+          path: summary
+          if-no-files-found: error
