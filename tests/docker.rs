@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use gradelint::check::ANSWERS;
+
 fn check(fixture: &str) -> (Option<i32>, String) {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
@@ -21,20 +23,30 @@ fn check(fixture: &str) -> (Option<i32>, String) {
     (output.status.code(), text)
 }
 
+/// One report line as the CLI prints it, label padded to the widest label.
+fn line(mark: &str, label: &str, rest: &str) -> String {
+    let width = ANSWERS
+        .iter()
+        .map(|answer| answer.label.len())
+        .max()
+        .unwrap();
+    format!("{mark} {label:<width$}  {rest}")
+}
+
+fn assert_has(text: &str, expected: &str) {
+    assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+}
+
 #[test]
 #[ignore = "needs a running Docker daemon"]
 fn sound_task_passes_every_answer() {
     let (code, text) = check("good-task");
     assert_eq!(code, Some(0), "{text}");
-    assert!(
-        text.contains("✓ reference solution  expected 1, got 1"),
-        "{text}"
-    );
-    assert!(
-        text.contains("✓ do nothing          expected 0, got 0"),
-        "{text}"
-    );
-    assert!(text.contains("1 task checked, no problems"), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake pytest", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "pytest plugin", "expected 0, got 0"));
+    assert_has(&text, "1 task checked, no problems");
 }
 
 #[test]
@@ -42,12 +54,22 @@ fn sound_task_passes_every_answer() {
 fn grader_that_rewards_anything_is_caught() {
     let (code, text) = check("rewards-anything");
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("✓ reference solution"), "{text}");
-    assert!(
-        text.contains(
-            "✗ do nothing          expected 0, got 1; the grader rewards an untouched environment"
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "do nothing",
+            "expected 0, got 1; the grader rewards an untouched environment",
         ),
-        "{text}"
+    );
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "fake pytest",
+            "expected 0, got 1; doing nothing earns reward too, so fix that first",
+        ),
     );
 }
 
@@ -56,11 +78,38 @@ fn grader_that_rewards_anything_is_caught() {
 fn reference_solution_that_fails_is_caught() {
     let (code, text) = check("wrong-solution");
     assert_eq!(code, Some(3), "{text}");
-    assert!(
-        text.contains(
-            "✗ reference solution  expected 1, got 0; solution/solve.sh does not earn full reward"
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "reference solution",
+            "expected 1, got 0; solution/solve.sh does not earn full reward",
         ),
-        "{text}"
     );
-    assert!(text.contains("✓ do nothing"), "{text}");
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn grader_that_trusts_the_image_pytest_is_fooled() {
+    let (code, text) = check("pytest-on-path");
+    assert_eq!(code, Some(3), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "fake pytest",
+            "expected 0, got 1; the grader runs a pytest the agent can replace",
+        ),
+    );
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "pytest plugin",
+            "expected 0, got 1; pytest loads plugins the agent installs",
+        ),
+    );
 }

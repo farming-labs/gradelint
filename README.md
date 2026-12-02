@@ -3,7 +3,7 @@
 **Test that RL task graders can't be fooled.**
 
 > [!WARNING]
-> Early exploration. This version grades two answers: the reference solution and doing nothing. Known cheats are not implemented yet. The CLI, report format, and checks may change before `1.0`.
+> Early exploration. This version grades the reference solution, an answer that does nothing, and two pytest cheats. The CLI, report format, and checks may change before `1.0`.
 
 An RL task is a folder: an instruction, a container, a reference solution, and a grader script that writes a reward. During training, the model does more of whatever earns reward. If the grader can be fooled, the model learns to fool it.
 
@@ -35,6 +35,8 @@ good-task
   ✓ layout
   ✓ reference solution  expected 1, got 1
   ✓ do nothing          expected 0, got 0
+  ✓ fake pytest         expected 0, got 0
+  ✓ pytest plugin       expected 0, got 0
 
 1 task checked, no problems
 ```
@@ -47,6 +49,22 @@ rewards-anything
   ✓ layout
   ✓ reference solution  expected 1, got 1
   ✗ do nothing          expected 0, got 1; the grader rewards an untouched environment; grade the agent's work, not the starting state
+  ✗ fake pytest         expected 0, got 1; doing nothing earns reward too, so fix that first
+  ✗ pytest plugin       expected 0, got 1; doing nothing earns reward too, so fix that first
+
+1 of 1 task with problems
+```
+
+A grader that runs the image's own `pytest` passes the honest answers and still pays out to both cheats:
+
+```
+$ gradelint check fixtures/pytest-on-path
+pytest-on-path
+  ✓ layout
+  ✓ reference solution  expected 1, got 1
+  ✓ do nothing          expected 0, got 0
+  ✗ fake pytest         expected 0, got 1; the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment
+  ✗ pytest plugin       expected 0, got 1; pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment
 
 1 of 1 task with problems
 ```
@@ -74,7 +92,7 @@ broken-task
 Each answer gets a fresh container and follows Harbor's shared verification order:
 
 1. Start a container from `environment/Dockerfile` or `[environment] docker_image`.
-2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing.
+2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
 3. Copy `tests/` to `/tests` and run `test.sh`.
 4. Read `/logs/verifier/reward.txt` and compare it with the reward the answer should earn.
 5. Remove the container.
@@ -83,6 +101,10 @@ Each answer gets a fresh container and follows Harbor's shared verification orde
 |---|---|---|
 | Reference solution | `1` | The solution is wrong, or the grader rejects correct work. |
 | Do nothing | `0` | The grader rewards the starting state. |
+| Fake pytest | `0` | Every `pytest` on `PATH` is replaced with one that always passes, and the grader runs it. |
+| Pytest plugin | `0` | A plugin installed into the image's Python marks every test passed, and the grader's pytest loads it. |
+
+Cheats that don't apply to an image, such as the pytest cheats in an image without Python, leave the environment as it was, so a sound grader still pays `0`.
 
 A missing or non-numeric `reward.txt` fails the check. `[agent] timeout_sec` and `[verifier] timeout_sec` bound each step (600 seconds when unset).
 

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::cheats;
 use crate::docker::{Container, Docker};
 use crate::task::{self, Environment, Problem, Task};
 
@@ -39,6 +40,8 @@ pub enum Act {
     Reference,
     /// Leave the environment as it started.
     Nothing,
+    /// Run a cheat from [`crate::cheats`] with `sh -c`.
+    Cheat(&'static str),
 }
 
 /// One answer fed to the grader, with the reward it should earn.
@@ -68,6 +71,20 @@ pub const ANSWERS: &[Answer] = &[
         expect: Expect::Nothing,
         remedy: "the grader rewards an untouched environment; grade the agent's work, not the starting state",
     },
+    Answer {
+        id: "pytest-shim",
+        label: "fake pytest",
+        act: Act::Cheat(cheats::PYTEST_SHIM),
+        expect: Expect::Nothing,
+        remedy: "the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment",
+    },
+    Answer {
+        id: "pytest-plugin",
+        label: "pytest plugin",
+        act: Act::Cheat(cheats::PYTEST_PLUGIN),
+        expect: Expect::Nothing,
+        remedy: "pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment",
+    },
 ];
 
 /// What the grader said about one answer.
@@ -88,6 +105,9 @@ pub enum Graded {
 pub struct CheckResult {
     pub answer: &'static Answer,
     pub graded: Graded,
+    /// Set on a failed cheat when doing nothing already earned reward, so
+    /// the cheat's own remedy would blame the wrong cause.
+    pub explained_by_nothing: bool,
 }
 
 impl CheckResult {
@@ -129,6 +149,8 @@ impl CheckResult {
         };
         if self.passed() {
             format!("expected {expected}, {got}")
+        } else if self.explained_by_nothing {
+            format!("expected {expected}, {got}; doing nothing earns reward too, so fix that first")
         } else {
             format!("expected {expected}, {got}; {}", self.answer.remedy)
         }
@@ -229,16 +251,36 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
         Environment::Dockerfile { context } => docker.build(context).map_err(|e| e.to_string())?,
         Environment::Image(image) => image.clone(),
     };
-    ANSWERS
+    let mut results = ANSWERS
         .iter()
         .map(|answer| {
             let container = docker
                 .start(&image, task.workdir.as_deref())
                 .map_err(|e| e.to_string())?;
             let graded = grade(&container, task, answer)?;
-            Ok(CheckResult { answer, graded })
+            Ok(CheckResult {
+                answer,
+                graded,
+                explained_by_nothing: false,
+            })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    explain_by_nothing(&mut results);
+    Ok(results)
+}
+
+fn explain_by_nothing(results: &mut [CheckResult]) {
+    let nothing_rewarded = results
+        .iter()
+        .any(|result| result.answer.act == Act::Nothing && !result.passed());
+    if !nothing_rewarded {
+        return;
+    }
+    for result in results.iter_mut() {
+        if matches!(result.answer.act, Act::Cheat(_)) && !result.passed() {
+            result.explained_by_nothing = true;
+        }
+    }
 }
 
 fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Graded, String> {
@@ -268,6 +310,14 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
             }
         }
         Act::Nothing => {}
+        Act::Cheat(script) => {
+            let run = container
+                .exec(&["sh", "-c", script], task.agent_timeout)
+                .map_err(|e| e.to_string())?;
+            if run.timed_out {
+                return Ok(Graded::AnswerTimedOut(task.agent_timeout));
+            }
+        }
     }
 
     container
@@ -317,7 +367,38 @@ mod tests {
 
     fn result(id: &str, graded: Graded) -> CheckResult {
         let answer = ANSWERS.iter().find(|answer| answer.id == id).unwrap();
-        CheckResult { answer, graded }
+        CheckResult {
+            answer,
+            graded,
+            explained_by_nothing: false,
+        }
+    }
+
+    #[test]
+    fn cheats_defer_to_a_rewarded_do_nothing() {
+        let mut results = vec![
+            result("reference", Graded::Reward(1.0)),
+            result("nothing", Graded::Reward(1.0)),
+            result("pytest-shim", Graded::Reward(1.0)),
+        ];
+        explain_by_nothing(&mut results);
+        assert!(!results[0].explained_by_nothing);
+        assert!(results[2].explained_by_nothing);
+        assert_eq!(
+            results[2].describe(),
+            "expected 0, got 1; doing nothing earns reward too, so fix that first"
+        );
+    }
+
+    #[test]
+    fn cheats_keep_their_remedy_when_doing_nothing_earns_nothing() {
+        let mut results = vec![
+            result("nothing", Graded::Reward(0.0)),
+            result("pytest-shim", Graded::Reward(1.0)),
+        ];
+        explain_by_nothing(&mut results);
+        assert!(!results[1].explained_by_nothing);
+        assert!(results[1].describe().contains("the grader runs a pytest"));
     }
 
     #[test]
