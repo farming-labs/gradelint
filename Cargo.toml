@@ -1,0 +1,21 @@
+[package]
+name = "gradelint"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Test that RL task graders can't be fooled."
+license = "MIT"
+repository = "https://github.com/farming-labs/gradelint"
+homepage = "https://github.com/farming-labs/gradelint"
+readme = "README.md"
+keywords = ["reinforcement-learning", "rl", "grader", "harbor", "cli"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+strip = true
