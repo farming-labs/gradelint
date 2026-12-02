@@ -31,8 +31,10 @@ Every 2.1 grader paid full reward to a cheat that did none of the task: 83 to a 
 ## Install
 
 ```sh
-cargo install --git https://github.com/farming-labs/gradelint
+cargo install gradelint
 ```
+
+Prebuilt binaries for macOS, Linux, and Windows are on the [releases page](https://github.com/farming-labs/gradelint/releases), with `SHA256SUMS` and build provenance.
 
 gradelint runs each task in Docker, so it needs a running Docker daemon. Set `GRADELINT_DOCKER` to use another Docker-compatible CLI.
 
@@ -116,7 +118,7 @@ broken-task
 ```
 $ gradelint check ./tasks/broken-task --json
 {
-  "gradelint_version": "0.0.0",
+  "gradelint_version": "0.1.0",
   "schema_version": 1,
   "summary": {
     "exit_code": 3,

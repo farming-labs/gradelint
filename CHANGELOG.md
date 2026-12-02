@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.1.0
+
+First release. `gradelint check` runs answers whose correct reward is already known through each [Harbor](https://docs.harborframework.com) task's own grader, and reports every grader that gives the wrong score.
+
+- Five answers per task, each in a fresh container: the reference solution (should earn 1), doing nothing (0), and three cheats that should earn 0: a fake `pytest` on `PATH`, a pytest plugin planted in the image's Python, and a fake `uv` with a `curl` that serves its installer.
+- Every layout problem is reported at once, before anything runs.
+- `--json` prints a versioned report (`schema_version` 1), with the last 200 lines of each answer's and grader's output.
+- Exit codes: `0` every task passed, `1` some task could not be checked, `2` usage error, `3` a task has a problem.
+- Prebuilt images are pulled before they start, with 30 minutes to download.
+
+On Terminal-Bench 2.1, every one of the 89 graders paid full reward to one of the cheats, where the oracle and nop checks flag 5 tasks. See [bench/README.md](bench/README.md).
+
+Not supported yet, and reported as unchecked: docker-compose environments, separate verification, multi-step tasks, and `reward.json`.
