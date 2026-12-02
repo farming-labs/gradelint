@@ -2,13 +2,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use gradelint::check::{self, ANSWERS, TaskReport, TaskStatus};
+use gradelint::docker::Docker;
 use gradelint::exit::{self, Outcome};
-use gradelint::task::{self, Problem};
+use gradelint::task;
 
 const EXAMPLES: &str = "\
 Examples:
   gradelint check ./tasks/fix-login-bug
   gradelint check ./tasks
+
+Environment:
+  GRADELINT_DOCKER  container CLI to run (default: docker)
 
 Exit codes:
   0  every task passed
@@ -26,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check Harbor task folders.
+    /// Run answers with a known reward through each task's grader.
     Check {
         /// A Harbor task folder, or a folder whose subfolders are tasks.
         #[arg(required = true, value_name = "PATH")]
@@ -37,11 +42,11 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Check { paths } => check(&paths),
+        Command::Check { paths } => run_check(&paths),
     }
 }
 
-fn check(paths: &[PathBuf]) -> ExitCode {
+fn run_check(paths: &[PathBuf]) -> ExitCode {
     let mut roots = Vec::new();
     let mut usage_errors = Vec::new();
     for path in paths {
@@ -57,36 +62,54 @@ fn check(paths: &[PathBuf]) -> ExitCode {
         return ExitCode::from(exit::USAGE);
     }
 
+    let reports = check::check_tasks(&roots, &Docker::from_env());
     let mut outcome = Outcome::default();
-    for root in &roots {
-        println!("{}", task::display_name(root));
-        match task::load(root) {
-            Ok(_) => println!("  ✓ layout"),
-            Err(problems) => {
-                print_problems(&problems);
-                if problems.iter().any(|problem| problem.code.is_unsupported()) {
-                    outcome.tasks_unchecked += 1;
-                } else {
-                    outcome.tasks_with_problems += 1;
-                }
-            }
+    for report in &reports {
+        print_report(report);
+        if report.is_unchecked() {
+            outcome.tasks_unchecked += 1;
+        } else if report.has_problems() {
+            outcome.tasks_with_problems += 1;
         }
-        println!();
     }
-
-    println!("{}", summary(roots.len(), outcome));
+    println!("{}", summary(reports.len(), outcome));
     ExitCode::from(outcome.exit_code())
 }
 
-fn print_problems(problems: &[Problem]) {
-    for problem in problems {
-        let mark = if problem.code.is_unsupported() {
-            "-"
-        } else {
-            "✗"
-        };
-        println!("  {mark} {}", problem.message);
+fn print_report(report: &TaskReport) {
+    println!("{}", report.name);
+    match &report.status {
+        TaskStatus::Checked(results) => {
+            let width = ANSWERS
+                .iter()
+                .map(|answer| answer.label.len())
+                .max()
+                .unwrap_or(0);
+            println!("  ✓ layout");
+            for result in results {
+                let mark = if result.passed() { "✓" } else { "✗" };
+                println!(
+                    "  {mark} {:<width$}  {}",
+                    result.answer.label,
+                    result.describe()
+                );
+            }
+        }
+        TaskStatus::Invalid(problems) => {
+            for problem in problems {
+                println!("  ✗ {}", problem.message);
+            }
+        }
+        TaskStatus::Unchecked { layout_ok, reasons } => {
+            if *layout_ok {
+                println!("  ✓ layout");
+            }
+            for reason in reasons {
+                println!("  - not checked: {reason}");
+            }
+        }
     }
+    println!();
 }
 
 fn summary(total: usize, outcome: Outcome) -> String {

@@ -1,0 +1,4 @@
+# Fixture scripts run inside Linux containers, so they keep LF endings on
+# every checkout.
+*.sh text eol=lf
+fixtures/** text eol=lf

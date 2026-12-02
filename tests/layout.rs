@@ -2,9 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+/// Layout tests never reach Docker: a missing container CLI stops every
+/// valid task right after its layout passes.
 fn gradelint(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gradelint"))
         .args(args)
+        .env("GRADELINT_DOCKER", "gradelint-no-such-docker")
         .output()
         .expect("gradelint binary runs")
 }
@@ -42,11 +45,16 @@ fn write_task(dir: &Path, toml: &str) {
 }
 
 #[test]
-fn complete_task_passes_layout() {
+fn complete_task_passes_layout_before_grading() {
     let output = check(&[&fixture("good-task")]);
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-    assert!(stdout(&output).contains("✓ layout"));
-    assert!(stdout(&output).contains("1 task checked, no problems"));
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+    assert!(
+        text.contains("not checked: gradelint-no-such-docker is not installed"),
+        "{text}"
+    );
+    assert!(text.contains("1 of 1 task could not be checked"), "{text}");
 }
 
 #[test]
@@ -99,7 +107,9 @@ fn docker_image_replaces_the_dockerfile() {
     fs::remove_file(dir.path().join("environment/Dockerfile")).unwrap();
 
     let output = check(&[dir.path()]);
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
 }
 
 #[test]
@@ -150,10 +160,13 @@ fn folder_of_tasks_is_checked_in_name_order() {
 
     let output = check(&[dir.path()]);
     let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
     let a = text.find("a-task").expect("a-task is listed");
     let b = text.find("b-task").expect("b-task is listed");
     assert!(a < b, "{text}");
     assert!(!text.contains("not-a-task"), "{text}");
-    assert!(text.contains("1 of 2 tasks with problems"), "{text}");
+    assert!(
+        text.contains("1 of 2 tasks could not be checked; 1 with problems"),
+        "{text}"
+    );
 }

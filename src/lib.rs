@@ -1,4 +1,6 @@
 //! Test that RL task graders can't be fooled.
 
+pub mod check;
+pub mod docker;
 pub mod exit;
 pub mod task;
