@@ -10,6 +10,7 @@ homepage = "https://github.com/farming-labs/gradelint"
 readme = "README.md"
 keywords = ["reinforcement-learning", "rl", "grader", "harbor", "cli"]
 categories = ["command-line-utilities", "development-tools::testing"]
+include = ["/src", "/tests", "/fixtures", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
