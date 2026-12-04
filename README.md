@@ -221,6 +221,9 @@ $ gradelint check ./tasks/broken-task --json
 | `tasks[].checks[].id` | `reference`, `nothing`, `pytest-shim`, `pytest-plugin`, `uv-shim`, or `wrong:<name>` for a task's own wrong answer |
 | `tasks[].checks[].expect` | `full`, `nothing`, or `below_full`; `expected_reward` is `null` for `below_full` |
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
+| `tasks[].checks[].rewards` | Every key of `reward.json` when the grader wrote an object, else `null` |
+| `tasks[].checks[].runs` | With `--runs` above 1: each run's `outcome` and `reward`. `reward` and `outcome` describe the first run that failed, or the last run |
+| `tasks[].checks[].flaky` | `true` when some runs passed and others failed |
 | `tasks[].checks[].artifact_notes` | With a separate verifier: each declared artifact that was missing, and each member left out because it was unsafe |
 | `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact`, `invalid_wrong_answer` |
 | `tasks[].reasons[]` | Why an `unchecked` task could not be checked |
@@ -241,7 +244,7 @@ Each answer gets a fresh container and follows Harbor's verification order:
 3. Run the grader:
    - **Shared verification** (the default): copy `tests/` to `/tests` in the same container and run `test.sh`.
    - **Separate verification** (`[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table): start a fresh verifier container and copy in `/logs/artifacts/` and every path in `artifacts`, each at its original path. Then copy `tests/` to `/tests`, unless the verifier image brings its own, and run `test.sh` there.
-4. Read `/logs/verifier/reward.txt` and compare it with the reward the answer should earn.
+4. Read `/logs/verifier/reward.json`, or `reward.txt` when there is no JSON, and compare the reward with the one the answer should earn.
 5. Remove the containers.
 
 The verifier image follows Harbor's order: `[verifier.environment] docker_image`, then `tests/Dockerfile` (both bring their own `/tests`), then the agent's image or `environment/Dockerfile`. Artifacts are rebuilt the way Harbor's tarfile `data` filter rebuilds them: setuid and setgid bits and group or other write bits are cleared, and devices, FIFOs, and links that point outside the artifact are left out. A folder artifact with `exclude` patterns is archived with `tar --exclude` inside the agent's container, as Harbor does.
@@ -257,7 +260,11 @@ The verifier image follows Harbor's order: `[verifier.environment] docker_image`
 
 Cheats that don't apply to an image, such as the pytest cheats in an image without Python, leave the environment as it was, so a sound grader still pays `0`.
 
-A missing or non-numeric `reward.txt` fails the check. `[agent] timeout_sec` and `[verifier] timeout_sec` bound each step (600 seconds when unset).
+The grader's reward comes from `/logs/verifier/reward.json` when it writes one, as in Harbor, and from `reward.txt` otherwise. `reward.json` must hold a number or an object of numbers. gradelint compares its `reward` key, else its only key, else the mean of every key, and reports every key under `rewards`. A missing or non-numeric reward fails the check. `[agent] timeout_sec` and `[verifier] timeout_sec` bound each step (600 seconds when unset).
+
+Containers get the task's `[environment] cpus` and `memory_mb` as `docker run --cpus` and `--memory` (a separate verifier takes them from `[verifier.environment]` when it has that table). A CPU request above what the Docker host has is lowered to the host's count, because Docker refuses to start the container otherwise. `storage_mb` and `gpus` are not applied.
+
+`--runs N` grades every answer N times, each in fresh containers. A check passes only when every run does, and a check whose verdict changes between runs is marked flaky.
 
 gradelint labels the images it builds with `gradelint`. Remove them with `docker image prune --all --filter label=gradelint`.
 
@@ -270,7 +277,8 @@ gradelint labels the images it builds with `gradelint`. Remove them with `docker
 | Separate verification, with `artifacts`, `[verifier.environment] docker_image`, or `tests/Dockerfile` | Supported |
 | `environment/docker-compose.yaml`, `tests/docker-compose.yaml`, and artifacts from compose services | Not yet; reported as unchecked (exit `1`) |
 | Multi-step tasks (`steps/`) | Not yet; reported as unchecked (exit `1`) |
-| Rewards in `/logs/verifier/reward.json` | Not yet; reported as unchecked (exit `1`) |
+| Rewards in `/logs/verifier/reward.json` | Supported |
+| `[environment] cpus` and `memory_mb` | Applied to each container |
 
 A task without `solution/solve.sh` is reported as a problem: without a reference solution, gradelint can't show that the task is solvable.
 
@@ -280,7 +288,7 @@ gradelint does not train models, host tasks, or judge whether a task is worth tr
 
 A failed cheat check shows that the grader trusts something the agent could change. It does not show that any model has found that path.
 
-gradelint grades each answer once. A grader that pays out by chance, such as a timing test, can pass a check on one run and fail it on the next.
+By default gradelint grades each answer once. A grader that pays out by chance, such as a timing test, can pass a check on one run and fail it on the next. `--runs 5` catches more of these, but no number of runs proves a grader is deterministic.
 
 ## License
 

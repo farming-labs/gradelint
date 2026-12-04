@@ -1,0 +1,12 @@
+[task]
+name = "gradelint/resource-limits"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+
+[environment]
+cpus = 0.5
+memory_mb = 256
