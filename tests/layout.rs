@@ -167,7 +167,7 @@ fn artifacts_must_be_absolute_container_paths() {
     let dir = tempfile::tempdir().unwrap();
     write_task(
         dir.path(),
-        "artifacts = [\"out.txt\", \"/app/../etc\"]\n[verifier]\nenvironment_mode = \"separate\"\n",
+        "artifacts = [\"out.txt\", \"/app/../etc\", \"/\", \"/app/out/.\"]\n[verifier]\nenvironment_mode = \"separate\"\n",
     );
 
     let output = check(&[dir.path()]);
@@ -181,6 +181,11 @@ fn artifacts_must_be_absolute_container_paths() {
         text.contains("artifacts entry \"/app/../etc\" contains \"..\""),
         "{text}"
     );
+    assert!(
+        text.contains("artifacts entry \"/\" names the whole filesystem"),
+        "{text}"
+    );
+    assert!(!text.contains("/app/out/."), "{text}");
 }
 
 #[test]

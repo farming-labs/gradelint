@@ -7,7 +7,7 @@
 //! applies the same rules to the archive `docker cp` produces, so gradelint
 //! grades what Harbor would grade.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
@@ -90,6 +90,9 @@ pub fn sanitize(input: &[u8], layout: Layout<'_>, name: &str) -> io::Result<Sani
     let mut builder = Builder::new(Vec::new());
     let mut refused = Vec::new();
     let mut kept: HashSet<PathBuf> = HashSet::new();
+    // Symlinks kept so far, by path, so later links resolve through them
+    // the way the filesystem will.
+    let mut links: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut has_members = false;
     let is_folder = !matches!(layout, Layout::File(_));
 
@@ -160,7 +163,7 @@ pub fn sanitize(input: &[u8], layout: Layout<'_>, name: &str) -> io::Result<Sani
                 } else {
                     PathBuf::new()
                 };
-                if normalize(&base.join(&target)).is_none() {
+                if resolve(&base.join(&target), &links, 0).is_none() {
                     refused.push(format!(
                         "{shown}: symlink to {} leaves the artifact",
                         target.display()
@@ -171,6 +174,7 @@ pub fn sanitize(input: &[u8], layout: Layout<'_>, name: &str) -> io::Result<Sani
                 header.set_mode(0o777);
                 header.set_size(0);
                 builder.append_link(&mut header, &out_path, &target)?;
+                links.insert(relative.clone(), target);
             }
             EntryType::Link => {
                 let Some(target) = entry.link_name()?.map(|target| target.into_owned()) else {
@@ -239,6 +243,44 @@ fn strip_root(path: &Path) -> PathBuf {
     path.components()
         .filter(|component| !matches!(component, Component::RootDir | Component::Prefix(_)))
         .collect()
+}
+
+/// Resolves `path`, relative to the artifact root, the way the filesystem
+/// would once the archive is extracted: each component that is a symlink
+/// kept earlier is replaced by where it points, before any `..` that follows
+/// it. `None` when the path climbs above the root. Checking the text alone
+/// isn't enough: with `d -> .`, the text `d/d/../../x` stays inside, but on
+/// disk it climbs two levels out. Python's tarfile filter resolves links
+/// already extracted, and so does this.
+fn resolve(path: &Path, links: &HashMap<PathBuf, PathBuf>, depth: usize) -> Option<PathBuf> {
+    // Deeper than any honest chain of links; stops cycles.
+    const MAX_DEPTH: usize = 40;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !current.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                if let Some(target) = links.get(&current) {
+                    if target.has_root() {
+                        return None;
+                    }
+                    let base = current.parent().map(Path::to_path_buf).unwrap_or_default();
+                    current = resolve(&base.join(target), links, depth + 1)?;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(current)
 }
 
 /// Resolves `.` and `..` without touching the filesystem. `None` when the
@@ -391,6 +433,30 @@ mod tests {
         assert!(result.refused[1].contains("leaves the artifact"));
         assert!(result.refused[2].contains("hard link to etc/shadow"));
         assert!(result.refused[3].contains("special file"));
+    }
+
+    #[test]
+    fn links_cannot_climb_out_through_earlier_links() {
+        // d -> . makes each "d/" a step that goes nowhere, so the text of l
+        // stays inside while the path on disk climbs to /tests.
+        let input = archive(&[
+            ("out", Member::Dir),
+            ("out/d", Member::Symlink(".")),
+            (
+                "out/l",
+                Member::Symlink("d/d/d/d/../../../../tests/expected.txt"),
+            ),
+            ("out/fine", Member::Symlink("d/report.json")),
+            ("out/loop", Member::Symlink("loop")),
+        ]);
+        let result = sanitize(&input, Layout::Folder("out"), "out").unwrap();
+        let kept: Vec<String> = members(&result.archive)
+            .into_iter()
+            .map(|(path, ..)| path)
+            .collect();
+        assert_eq!(kept, ["out", "out/d", "out/fine", "out/loop"]);
+        assert_eq!(result.refused.len(), 1, "{:?}", result.refused);
+        assert!(result.refused[0].starts_with("out/l: symlink to d/d/d/d/"));
     }
 
     #[test]

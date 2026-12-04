@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Separate verification. A task with `[verifier] environment_mode = "separate"` or a `[verifier.environment]` table is graded in a fresh verifier container that receives `/logs/artifacts/` and the paths in `artifacts`, rebuilt the way Harbor's tarfile `data` filter rebuilds them. The verifier image follows Harbor's order: `[verifier.environment] docker_image`, `tests/Dockerfile`, then the agent's image.
+- Separate verification. A task with `[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table without `environment_mode = "shared"` (that combination is invalid), is graded in a fresh verifier container that receives `/logs/artifacts/` and the paths in `artifacts`, rebuilt the way Harbor's tarfile `data` filter rebuilds them. The verifier image follows Harbor's order: `[verifier.environment] docker_image`, `tests/Dockerfile`, then the agent's image.
 - When a check fails in a separate verifier, the report lists each declared artifact that was missing and each member that was left out. JSON: `tasks[].verifier_mode` and `checks[].artifact_notes`.
 - New problem code `invalid_artifact` for an `artifacts` entry that isn't an absolute path or contains `..`.
 

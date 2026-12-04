@@ -100,7 +100,7 @@ uv-at-grading-time
 1 of 1 task with problems
 ```
 
-Grading in a separate verifier container stops all three cheats. This is the same grader as `pytest-on-path`, but it runs in a fresh copy of the image that receives only the declared artifact, `/app/calc.py`:
+Grading in a separate verifier container stops all three cheats. This is the same grader as `pytest-on-path`, but it runs in a fresh copy of the image that receives only the declared artifact, `/app/calc.py`, and Harbor's `/logs/artifacts/` folder:
 
 ```
 $ gradelint check fixtures/separate-verifier
@@ -115,7 +115,7 @@ separate-verifier
 1 task checked, no problems
 ```
 
-A separate verifier only sees what `artifacts` carries over. When a task declares the wrong path, the reference solution fails, and the report says which artifact was missing:
+A separate verifier only sees what `artifacts` carries over, plus `/logs/artifacts/`. When a task declares the wrong path, the reference solution fails, and the report says which artifact was missing:
 
 ```
 $ gradelint check fixtures/missing-artifact

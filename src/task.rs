@@ -440,6 +440,22 @@ fn artifacts(entries: &[ArtifactEntry], problems: &mut Vec<Problem>) -> Vec<Arti
             ));
             continue;
         }
+        // Harbor reads sources as paths, so "/app/out/." and "/app//out" both
+        // name /app/out.
+        let parts: Vec<&str> = source
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.is_empty() {
+            problems.push(Problem::new(
+                ProblemCode::InvalidArtifact,
+                format!(
+                    "artifacts entry {source:?} names the whole filesystem; list the files or folders the grader reads"
+                ),
+            ));
+            continue;
+        }
+        let source = format!("/{}", parts.join("/"));
         if let Some(service) = service.filter(|service| service != "main") {
             problems.push(Problem::new(
                 ProblemCode::UnsupportedCompose,

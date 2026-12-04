@@ -550,12 +550,9 @@ fn transfer(
                 .iter()
                 .map(|reason| format!("{source}: left out {reason}")),
         );
-        if !sanitized.has_members {
-            continue;
-        }
         if kind == PathKind::Folder {
             // Harbor empties the folder first, so the verifier image's own
-            // copy can't mix with the agent's.
+            // copy can't mix with the agent's, even when nothing survives.
             let removed = verifier
                 .exec(&["rm", "-rf", source], SETUP_TIMEOUT)
                 .map_err(|e| e.to_string())?;
@@ -565,6 +562,13 @@ fn transfer(
                     removed.stderr.trim()
                 ));
             }
+            if !sanitized.has_members {
+                make_dirs(verifier, &[source])?;
+                continue;
+            }
+        }
+        if !sanitized.has_members {
+            continue;
         }
         make_dirs(verifier, &[parent])?;
         verifier
