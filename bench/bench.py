@@ -206,7 +206,7 @@ def summarize(args):
     versions = sorted({meta["gradelint"] for meta in metas if meta["gradelint"]})
     commits = sorted({meta["gradelint_commit"][:7] for meta in metas if meta["gradelint_commit"]})
     runners = sorted({meta["runner"] for meta in metas if meta["runner"]})
-    lines = ["# gradelint on Terminal-Bench", ""]
+    lines = ["# gradelint benchmark", ""]
     lines.append(
         f"{', '.join(versions)}"
         + (f" ({', '.join(commits)})" if commits else "")
@@ -254,8 +254,14 @@ def summarize(args):
             )
     lines.append("")
 
-    if len(datasets) == 2:
-        old, new = datasets
+    # Only datasets that declare an earlier version of themselves get the
+    # changed-task and repeat-run comparison.
+    pairs = [
+        (DATASETS[new]["compare_with"], new)
+        for new in datasets
+        if DATASETS[new].get("compare_with") in datasets
+    ]
+    for old, new in pairs:
         shared = sorted({task for ds, task in rows if ds == old} & {task for ds, task in rows if ds == new})
         changed = [task for task in shared if tree(old, task) != tree(new, task)]
         same = [task for task in shared if task not in changed]
