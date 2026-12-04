@@ -34,5 +34,12 @@
     "repository": "https://github.com/Factory-AI/legacy-bench",
     "commit": "12fa7cf969b7a253183388040d566fb353a1ab31",
     "tasks_dir": "tasks"
+  },
+  "terminal-bench-2.1-separate": {
+    "repository": "https://github.com/harbor-framework/terminal-bench-2-1",
+    "commit": "12b7565679ce5006230b820666353673a133db93",
+    "tasks_dir": "tasks",
+    "transform": "separate-verifier",
+    "derived_from": "terminal-bench-2.1"
   }
 }

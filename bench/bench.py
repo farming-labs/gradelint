@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -52,7 +53,80 @@ def fetch(name):
         git("checkout", "-q", "FETCH_HEAD", cwd=root)
     if git("rev-parse", "HEAD", cwd=root) != spec["commit"]:
         fail(f"{root} is not at {spec['commit']}; remove it and rerun")
-    return root / spec["tasks_dir"]
+    tasks_dir = root / spec["tasks_dir"]
+    if spec.get("transform") == "separate-verifier":
+        transform_once(tasks_dir, root / ".gradelint-transformed")
+    return tasks_dir
+
+
+def transform_once(tasks_dir, marker):
+    """Moves every task's grading to a separate verifier, once per checkout."""
+    if marker.exists():
+        return
+    skipped = []
+    for task_dir in sorted(tasks_dir.iterdir()):
+        if (task_dir / "task.toml").is_file() and not to_separate_verifier(task_dir):
+            skipped.append(task_dir.name)
+    marker.write_text("".join(f"{name}\n" for name in skipped))
+    if skipped:
+        print(f"left out {len(skipped)} tasks without a working folder: {', '.join(skipped)}", file=sys.stderr)
+
+
+def working_folder(task_dir, config):
+    """[environment] workdir, else the last WORKDIR in environment/Dockerfile."""
+    workdir = config.get("environment", {}).get("workdir")
+    dockerfile = task_dir / "environment" / "Dockerfile"
+    if not workdir and dockerfile.is_file():
+        for line in dockerfile.read_text().splitlines():
+            match = re.match(r"\s*WORKDIR\s+(\S+)", line, re.IGNORECASE)
+            if match:
+                workdir = match.group(1).strip("\"'")
+    return workdir if workdir and workdir.startswith("/") else None
+
+
+def to_separate_verifier(task_dir):
+    """Rewrites task.toml so a fresh verifier grades the task and receives the
+    working folder as its only artifact. A task without an absolute working
+    folder is renamed out of the dataset, and the function returns False."""
+    import tomllib  # Python 3.11+, only needed for transformed datasets.
+
+    path = task_dir / "task.toml"
+    text = path.read_text()
+    config = tomllib.loads(text)
+    verifier = config.get("verifier", {})
+    workdir = working_folder(task_dir, config)
+    if (
+        workdir is not None
+        and verifier.get("environment_mode") == "separate"
+        and config.get("artifacts") == [workdir]
+    ):
+        # Rewritten by an earlier run that stopped before writing the marker.
+        return True
+    if config.get("artifacts") or "environment_mode" in verifier or "environment" in verifier:
+        fail(f"{task_dir.name} already configures its verifier; this transform expects shared tasks")
+    if workdir is None:
+        path.rename(task_dir / "task.toml.skipped")
+        return False
+    declaration = f"artifacts = [{json.dumps(workdir)}]"
+    if "artifacts" in config:
+        # Terminal-Bench 2.1 declares an empty list in every task.
+        text, replaced = re.subn(
+            r"^artifacts\s*=\s*\[\s*\][ \t]*$", declaration, text, count=1, flags=re.MULTILINE
+        )
+        if replaced != 1:
+            fail(f"{task_dir.name}: could not replace its empty artifacts list")
+    else:
+        text = declaration + "\n" + text
+    header = re.search(r"^\[verifier\][ \t]*$", text, re.MULTILINE)
+    if header:
+        text = text[: header.end()] + '\nenvironment_mode = "separate"' + text[header.end() :]
+    else:
+        text += '\n[verifier]\nenvironment_mode = "separate"\n'
+    rewritten = tomllib.loads(text)
+    assert rewritten["verifier"]["environment_mode"] == "separate", task_dir
+    assert rewritten["artifacts"] == [workdir], task_dir
+    path.write_text(text)
+    return True
 
 
 def task_names(tasks_dir):
@@ -307,6 +381,53 @@ def summarize(args):
                     f"| {summary_cell(rows[(new, task)], check_ids)} |"
                 )
             lines.append("")
+
+    variants = [
+        (DATASETS[variant]["derived_from"], variant)
+        for variant in datasets
+        if DATASETS[variant].get("derived_from") in datasets
+    ]
+    for original, variant in variants:
+        both = sorted(
+            task
+            for ds, task in rows
+            if ds == variant
+            and (original, task) in rows
+            and verdict(rows[(original, task)]) in ("passed", "failed")
+            and verdict(rows[(variant, task)]) in ("passed", "failed")
+        )
+        lines += [
+            f"## {variant} against {original}",
+            "",
+            f"`{variant}` is `{original}` with each task's grading moved to a separate verifier "
+            "that receives only the task's working folder. "
+            f"{len(both)} tasks were checked in both.",
+            "",
+            f"| Check | Failed in {original} | Failed in {variant} |",
+            "|---|---|---|",
+        ]
+        for id_ in check_ids:
+            failed = [
+                sum(1 for task in both if not checks_of(rows[(ds, task)]).get(id_, {"passed": True})["passed"])
+                for ds in (original, variant)
+            ]
+            lines.append(f"| {id_} | {failed[0]} | {failed[1]} |")
+        lines.append("")
+        # A payout is a reward above 0; errors and timeouts are not payouts.
+        still_paid = [
+            task
+            for task in both
+            if any(
+                check["outcome"] == "reward" and check["reward"] > 0
+                for id_, check in checks_of(rows[(variant, task)]).items()
+                if id_ not in BASELINE_CHECKS
+            )
+        ]
+        lines += [
+            f"Cheats still paid in `{variant}`: {len(still_paid)} tasks"
+            + (f" ({', '.join(still_paid)})." if still_paid else "."),
+            "",
+        ]
 
     lines += [
         "## Every task",
