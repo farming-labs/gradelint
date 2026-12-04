@@ -76,6 +76,7 @@ fn check_json(result: &CheckResult) -> Value {
     json!({
         "id": result.answer.id,
         "label": result.answer.label,
+        "expect": result.answer.expect.id(),
         "expected_reward": result.answer.expect.reward(),
         "outcome": outcome,
         "reward": reward,

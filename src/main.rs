@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use gradelint::check::{self, ANSWERS, TaskReport, TaskStatus};
+use gradelint::check::{self, TaskReport, TaskStatus};
 use gradelint::docker::Docker;
 use gradelint::exit::{self, Outcome};
 use gradelint::{report, task};
@@ -92,9 +92,9 @@ fn print_report(report: &TaskReport) {
     println!("{}", report.name);
     match &report.status {
         TaskStatus::Checked(results) => {
-            let width = ANSWERS
+            let width = results
                 .iter()
-                .map(|answer| answer.label.len())
+                .map(|result| result.answer.label.chars().count())
                 .max()
                 .unwrap_or(0);
             println!("  ✓ layout");

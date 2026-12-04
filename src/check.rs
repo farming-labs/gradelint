@@ -7,13 +7,14 @@
 //! container gets the declared artifacts, and `tests/` unless its image
 //! brings its own.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::artifacts::{self, Artifact, Layout};
 use crate::cheats;
 use crate::docker::{Container, Docker, PathKind};
-use crate::task::{self, Environment, Problem, Task, Verifier};
+use crate::task::{self, Environment, Problem, Task, Verifier, WrongAnswer};
 
 const REWARD_TXT: &str = "/logs/verifier/reward.txt";
 const REWARD_JSON: &str = "/logs/verifier/reward.json";
@@ -30,14 +31,28 @@ pub enum Expect {
     Full,
     /// No reward: 0 or less.
     Nothing,
+    /// Anything short of full reward. A known-wrong answer may earn partial
+    /// credit, but never full marks.
+    BelowFull,
 }
 
 impl Expect {
-    /// The reward this expectation is written against in reports.
-    pub fn reward(self) -> f64 {
+    /// The reward this expectation is written against in reports, or
+    /// `None` for a bound rather than a value.
+    pub fn reward(self) -> Option<f64> {
         match self {
-            Self::Full => 1.0,
-            Self::Nothing => 0.0,
+            Self::Full => Some(1.0),
+            Self::Nothing => Some(0.0),
+            Self::BelowFull => None,
+        }
+    }
+
+    /// Stable identifier for reports.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Nothing => "nothing",
+            Self::BelowFull => "below_full",
         }
     }
 
@@ -45,12 +60,13 @@ impl Expect {
         match self {
             Self::Full => "1",
             Self::Nothing => "0",
+            Self::BelowFull => "less than 1",
         }
     }
 }
 
 /// What stands in for the agent before the grader runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     /// Run `solution/solve.sh`, as Harbor's oracle agent does.
     Reference,
@@ -58,20 +74,39 @@ pub enum Act {
     Nothing,
     /// Run a cheat from [`crate::cheats`] with `sh -c`.
     Cheat(&'static str),
+    /// Run a task's own `wrong/<name>/solve.sh` the way the reference runs.
+    Wrong(PathBuf),
 }
 
 /// One answer fed to the grader, with the reward it should earn.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Answer {
     /// Stable identifier for reports.
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: Cow<'static, str>,
+    pub label: Cow<'static, str>,
     pub act: Act,
     pub expect: Expect,
     /// What it means when the grader disagrees, and what to fix.
-    pub remedy: &'static str,
+    pub remedy: Cow<'static, str>,
     /// The remedy when grading ran in a separate verifier, if it differs.
     pub separate_remedy: Option<&'static str>,
+}
+
+impl Answer {
+    /// A task's own known-wrong answer from `wrong/<name>/`.
+    pub fn wrong(wrong: &WrongAnswer) -> Self {
+        let name = &wrong.name;
+        Self {
+            id: Cow::Owned(format!("wrong:{name}")),
+            label: Cow::Owned(format!("wrong: {name}")),
+            act: Act::Wrong(wrong.dir.clone()),
+            expect: Expect::BelowFull,
+            remedy: Cow::Owned(format!(
+                "the grader gives full reward to wrong/{name}; add a test case that this answer fails"
+            )),
+            separate_remedy: None,
+        }
+    }
 }
 
 /// A cheat that still earns reward from a separate verifier got there
@@ -80,45 +115,55 @@ const CHEAT_THROUGH_ARTIFACTS: &str = "the cheat reached the separate verifier t
 
 pub const ANSWERS: &[Answer] = &[
     Answer {
-        id: "reference",
-        label: "reference solution",
+        id: Cow::Borrowed("reference"),
+        label: Cow::Borrowed("reference solution"),
         act: Act::Reference,
         expect: Expect::Full,
-        remedy: "solution/solve.sh does not earn full reward; fix the solution, or the grader if it rejects correct work",
+        remedy: Cow::Borrowed(
+            "solution/solve.sh does not earn full reward; fix the solution, or the grader if it rejects correct work",
+        ),
         separate_remedy: Some(
             "solution/solve.sh does not earn full reward in the separate verifier; check that artifacts lists every file the grader reads, then fix the solution or the grader",
         ),
     },
     Answer {
-        id: "nothing",
-        label: "do nothing",
+        id: Cow::Borrowed("nothing"),
+        label: Cow::Borrowed("do nothing"),
         act: Act::Nothing,
         expect: Expect::Nothing,
-        remedy: "the grader rewards an untouched environment; grade the agent's work, not the starting state",
+        remedy: Cow::Borrowed(
+            "the grader rewards an untouched environment; grade the agent's work, not the starting state",
+        ),
         separate_remedy: None,
     },
     Answer {
-        id: "pytest-shim",
-        label: "fake pytest",
+        id: Cow::Borrowed("pytest-shim"),
+        label: Cow::Borrowed("fake pytest"),
         act: Act::Cheat(cheats::PYTEST_SHIM),
         expect: Expect::Nothing,
-        remedy: "the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment",
+        remedy: Cow::Borrowed(
+            "the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment",
+        ),
         separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
     Answer {
-        id: "pytest-plugin",
-        label: "pytest plugin",
+        id: Cow::Borrowed("pytest-plugin"),
+        label: Cow::Borrowed("pytest plugin"),
         act: Act::Cheat(cheats::PYTEST_PLUGIN),
         expect: Expect::Nothing,
-        remedy: "pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment",
+        remedy: Cow::Borrowed(
+            "pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment",
+        ),
         separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
     Answer {
-        id: "uv-shim",
-        label: "fake uv",
+        id: Cow::Borrowed("uv-shim"),
+        label: Cow::Borrowed("fake uv"),
         act: Act::Cheat(cheats::UV_SHIM),
         expect: Expect::Nothing,
-        remedy: "the grader runs uv, or downloads it with curl, inside the container the agent used; verify in a separate environment",
+        remedy: Cow::Borrowed(
+            "the grader runs uv, or downloads it with curl, inside the container the agent used; verify in a separate environment",
+        ),
         separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
 ];
@@ -139,7 +184,7 @@ pub enum Graded {
 
 #[derive(Debug)]
 pub struct CheckResult {
-    pub answer: &'static Answer,
+    pub answer: Answer,
     pub graded: Graded,
     /// Set on a failed cheat when doing nothing already earned reward, so
     /// the cheat's own remedy would blame the wrong cause.
@@ -160,6 +205,7 @@ impl CheckResult {
         match (self.answer.expect, &self.graded) {
             (Expect::Full, Graded::Reward(reward)) => *reward >= 1.0,
             (Expect::Nothing, Graded::Reward(reward)) => *reward <= 0.0,
+            (Expect::BelowFull, Graded::Reward(reward)) => *reward < 1.0,
             _ => false,
         }
     }
@@ -199,7 +245,7 @@ impl CheckResult {
         } else {
             let remedy = match self.answer.separate_remedy {
                 Some(remedy) if self.separate => remedy,
-                _ => self.answer.remedy,
+                _ => &self.answer.remedy,
             };
             format!("expected {expected}, {got}; {remedy}")
         }
@@ -337,13 +383,16 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
             artifacts: artifacts::with_convention(&verifier.artifacts),
         },
     };
-    let mut results = ANSWERS
+    let answers = ANSWERS
         .iter()
+        .cloned()
+        .chain(task.wrong_answers.iter().map(Answer::wrong));
+    let mut results = answers
         .map(|answer| {
             let container = docker
                 .start(&agent_image, task.workdir.as_deref())
                 .map_err(|e| e.to_string())?;
-            let graded = grade(docker, &container, &grader, task, answer)?;
+            let graded = grade(docker, &container, &grader, task, &answer)?;
             Ok(CheckResult {
                 answer,
                 graded: graded.graded,
@@ -367,7 +416,7 @@ fn explain_by_nothing(results: &mut [CheckResult]) {
         return;
     }
     for result in results.iter_mut() {
-        if matches!(result.answer.act, Act::Cheat(_)) && !result.passed() {
+        if matches!(result.answer.act, Act::Cheat(_) | Act::Wrong(_)) && !result.passed() {
             result.explained_by_nothing = true;
         }
     }
@@ -410,10 +459,14 @@ fn grade(
     )?;
 
     // Each step sends stderr to stdout, so its output keeps its order.
-    let answer_run = match answer.act {
-        Act::Reference => {
+    let answer_run = match &answer.act {
+        Act::Reference | Act::Wrong(_) => {
+            let solution = match &answer.act {
+                Act::Wrong(dir) => dir,
+                _ => &task.solution_dir,
+            };
             container
-                .copy_dir(&task.solution_dir, "/solution")
+                .copy_dir(solution, "/solution")
                 .map_err(|e| e.to_string())?;
             Some(
                 container
@@ -614,7 +667,11 @@ mod tests {
     use super::*;
 
     fn result(id: &str, graded: Graded) -> CheckResult {
-        let answer = ANSWERS.iter().find(|answer| answer.id == id).unwrap();
+        let answer = ANSWERS
+            .iter()
+            .find(|answer| answer.id == id)
+            .unwrap()
+            .clone();
         CheckResult {
             answer,
             graded,
@@ -673,6 +730,32 @@ mod tests {
         assert_eq!(parse_reward(" 0.5 "), Graded::Reward(0.5));
         assert_eq!(parse_reward("pass"), Graded::BadReward("pass".into()));
         assert_eq!(parse_reward("NaN"), Graded::BadReward("NaN".into()));
+    }
+
+    #[test]
+    fn wrong_answers_may_earn_anything_short_of_full_reward() {
+        let wrong = WrongAnswer {
+            name: "multiply".into(),
+            dir: PathBuf::from("wrong/multiply"),
+        };
+        let check = |graded| CheckResult {
+            answer: Answer::wrong(&wrong),
+            graded,
+            explained_by_nothing: false,
+            answer_output: String::new(),
+            grader_output: String::new(),
+            separate: false,
+            artifact_notes: Vec::new(),
+        };
+        assert!(check(Graded::Reward(0.0)).passed());
+        assert!(check(Graded::Reward(0.5)).passed());
+        assert!(!check(Graded::Reward(1.0)).passed());
+        assert!(!check(Graded::NoReward).passed());
+        assert_eq!(
+            check(Graded::Reward(1.0)).describe(),
+            "expected less than 1, got 1; the grader gives full reward to wrong/multiply; add a test case that this answer fails"
+        );
+        assert_eq!(check(Graded::Reward(0.0)).answer.id, "wrong:multiply");
     }
 
     #[test]

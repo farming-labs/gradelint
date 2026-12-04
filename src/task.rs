@@ -30,6 +30,17 @@ pub struct Task {
     pub agent_timeout: Duration,
     pub verifier_timeout: Duration,
     pub verifier: Verifier,
+    /// The task's own known-wrong answers from `wrong/<name>/`, by name.
+    pub wrong_answers: Vec<WrongAnswer>,
+}
+
+/// A known-wrong answer a task author ships in `wrong/<name>/solve.sh`.
+/// It runs the way the reference solution runs, and the grader must not
+/// give it full reward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrongAnswer {
+    pub name: String,
+    pub dir: PathBuf,
 }
 
 /// Where `tests/test.sh` runs.
@@ -80,6 +91,7 @@ pub enum ProblemCode {
     MissingSolution,
     InvalidVerifierMode,
     InvalidArtifact,
+    InvalidWrongAnswer,
     UnsupportedSteps,
 }
 
@@ -96,6 +108,7 @@ impl ProblemCode {
             Self::MissingSolution => "missing_solution",
             Self::InvalidVerifierMode => "invalid_verifier_mode",
             Self::InvalidArtifact => "invalid_artifact",
+            Self::InvalidWrongAnswer => "invalid_wrong_answer",
             Self::UnsupportedSteps => "unsupported_steps",
         }
     }
@@ -308,6 +321,7 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
         ));
     }
 
+    let wrong_answers = wrong_answers(root, &mut problems);
     let agent_timeout = timeout(config.agent.timeout_sec, DEFAULT_AGENT_TIMEOUT);
     let verifier_timeout = timeout(config.verifier.timeout_sec, DEFAULT_VERIFIER_TIMEOUT);
 
@@ -337,9 +351,56 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
             agent_timeout,
             verifier_timeout,
             verifier,
+            wrong_answers,
         }),
         _ => Err(problems),
     }
+}
+
+/// Every `wrong/<name>/` folder, sorted by name. Each needs a `solve.sh`,
+/// and a name that reads cleanly in reports.
+fn wrong_answers(root: &Path, problems: &mut Vec<Problem>) -> Vec<WrongAnswer> {
+    let Ok(entries) = fs::read_dir(root.join("wrong")) else {
+        return Vec::new();
+    };
+    let mut answers: Vec<WrongAnswer> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter_map(|dir| {
+            let name = dir.file_name()?.to_string_lossy().into_owned();
+            Some(WrongAnswer { name, dir })
+        })
+        .collect();
+    answers.sort_by(|a, b| a.name.cmp(&b.name));
+    answers.retain(|answer| {
+        let valid_name = answer
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !valid_name {
+            problems.push(Problem::new(
+                ProblemCode::InvalidWrongAnswer,
+                format!(
+                    "wrong/{} has a name gradelint can't report; use letters, digits, '-', '_' or '.'",
+                    answer.name
+                ),
+            ));
+            return false;
+        }
+        if !answer.dir.join("solve.sh").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::InvalidWrongAnswer,
+                format!(
+                    "wrong/{} has no solve.sh; add the script that produces this wrong answer",
+                    answer.name
+                ),
+            ));
+            return false;
+        }
+        true
+    });
+    answers
 }
 
 /// True for separate verification. `environment_mode` wins when set; a
