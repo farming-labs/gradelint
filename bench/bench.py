@@ -94,9 +94,16 @@ def to_separate_verifier(task_dir):
     text = path.read_text()
     config = tomllib.loads(text)
     verifier = config.get("verifier", {})
+    workdir = working_folder(task_dir, config)
+    if (
+        workdir is not None
+        and verifier.get("environment_mode") == "separate"
+        and config.get("artifacts") == [workdir]
+    ):
+        # Rewritten by an earlier run that stopped before writing the marker.
+        return True
     if config.get("artifacts") or "environment_mode" in verifier or "environment" in verifier:
         fail(f"{task_dir.name} already configures its verifier; this transform expects shared tasks")
-    workdir = working_folder(task_dir, config)
     if workdir is None:
         path.rename(task_dir / "task.toml.skipped")
         return False
@@ -406,11 +413,12 @@ def summarize(args):
             ]
             lines.append(f"| {id_} | {failed[0]} | {failed[1]} |")
         lines.append("")
+        # A payout is a reward above 0; errors and timeouts are not payouts.
         still_paid = [
             task
             for task in both
             if any(
-                not check["passed"]
+                check["outcome"] == "reward" and check["reward"] > 0
                 for id_, check in checks_of(rows[(variant, task)]).items()
                 if id_ not in BASELINE_CHECKS
             )
