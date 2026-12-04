@@ -7,6 +7,32 @@
   "terminal-bench-2.1": {
     "repository": "https://github.com/harbor-framework/terminal-bench-2-1",
     "commit": "12b7565679ce5006230b820666353673a133db93",
+    "tasks_dir": "tasks",
+    "compare_with": "terminal-bench-2.0"
+  },
+  "terminal-bench-pro": {
+    "repository": "https://github.com/alibaba/terminal-bench-pro",
+    "commit": "82bc46de337f48d57a5d78f4900ce7eabc485101",
+    "tasks_dir": "."
+  },
+  "openthoughts-tblite": {
+    "repository": "https://github.com/open-thoughts/OpenThoughts-TBLite",
+    "commit": "f075e463472c7790b85793b392dff1fff20cc0e3",
+    "tasks_dir": "."
+  },
+  "compilebench": {
+    "repository": "https://github.com/QuesmaOrg/CompileBench",
+    "commit": "66e27468505706643088b79f8efad6260c274dc5",
+    "tasks_dir": "datasets/compilebench"
+  },
+  "otel-bench": {
+    "repository": "https://github.com/QuesmaOrg/otel-bench",
+    "commit": "bb6e21ad3caeceb82617dc5bf36e47deb33172ae",
+    "tasks_dir": "datasets/otel"
+  },
+  "legacy-bench": {
+    "repository": "https://github.com/Factory-AI/legacy-bench",
+    "commit": "12fa7cf969b7a253183388040d566fb353a1ab31",
     "tasks_dir": "tasks"
   }
 }
