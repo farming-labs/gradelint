@@ -87,6 +87,11 @@ fn check_json(result: &CheckResult) -> Value {
         }),
         "runs": result.runs.iter().map(run_json).collect::<Vec<_>>(),
         "flaky": result.flaky(),
+        "steps": result
+            .steps
+            .iter()
+            .map(|(name, reward)| json!({ "name": name, "reward": reward }))
+            .collect::<Vec<_>>(),
     })
 }
 

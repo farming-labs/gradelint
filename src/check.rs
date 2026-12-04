@@ -8,13 +8,16 @@
 //! brings its own.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::artifacts::{self, Artifact, Layout};
 use crate::cheats;
 use crate::docker::{ComposeStack, Container, Docker, Limits, PathKind};
-use crate::task::{self, Environment, Problem, Resources, Task, Verifier, WrongAnswer};
+use crate::task::{
+    self, Environment, MinReward, Problem, Resources, RewardStrategy, Step, Task, Verifier,
+    WrongAnswer,
+};
 
 const REWARD_TXT: &str = "/logs/verifier/reward.txt";
 const REWARD_JSON: &str = "/logs/verifier/reward.json";
@@ -217,6 +220,8 @@ pub struct CheckResult {
     pub runs: Vec<Graded>,
     /// Every metric in `reward.json`, when the grader wrote one.
     pub metrics: Option<Vec<(String, f64)>>,
+    /// Each graded step's reward, for a multi-step task.
+    pub steps: Vec<(String, f64)>,
 }
 
 /// Whether one outcome meets an expectation.
@@ -548,6 +553,7 @@ fn grade_task(docker: &Docker, task: &Task, options: Options) -> Result<Vec<Chec
                 artifact_notes: graded.artifact_notes,
                 runs: if options.runs > 1 { runs } else { Vec::new() },
                 metrics: graded.metrics,
+                steps: graded.steps,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -575,6 +581,55 @@ struct Grading {
     grader_output: String,
     artifact_notes: Vec<String>,
     metrics: Option<Vec<(String, f64)>>,
+    steps: Vec<(String, f64)>,
+}
+
+impl Grading {
+    /// An answer that ran past its timeout, before any grading.
+    fn answer_timed_out(limit: Duration, answer_output: String) -> Self {
+        Self {
+            graded: Graded::AnswerTimedOut(limit),
+            answer_output,
+            grader_output: String::new(),
+            artifact_notes: Vec::new(),
+            metrics: None,
+            steps: Vec::new(),
+        }
+    }
+}
+
+/// What the answer does before one round of grading.
+enum Action<'a> {
+    /// Copy the folder to `/solution` and run its `solve.sh`.
+    Solution(&'a Path),
+    /// Run a cheat with `sh -c`.
+    Script(&'static str),
+    Nothing,
+}
+
+/// Runs an action and returns its output, or `None` when it did nothing.
+fn act(
+    container: &Container<'_>,
+    action: &Action<'_>,
+    limit: Duration,
+) -> Result<Option<crate::docker::RunOutput>, String> {
+    // Each step sends stderr to stdout, so its output keeps its order.
+    match action {
+        Action::Solution(dir) => {
+            container
+                .copy_dir(dir, "/solution")
+                .map_err(|e| e.to_string())?;
+            container
+                .exec(&["bash", "-c", "bash /solution/solve.sh 2>&1"], limit)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        Action::Script(script) => container
+            .exec(&["sh", "-c", &format!("exec 2>&1\n{script}")], limit)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Action::Nothing => Ok(None),
+    }
 }
 
 fn make_dirs(container: &Container<'_>, dirs: &[&str]) -> Result<(), String> {
@@ -605,52 +660,246 @@ fn grade(
         container,
         &["/logs/verifier", "/logs/agent", artifacts::CONVENTION_DIR],
     )?;
+    if !task.steps.is_empty() {
+        return grade_steps(docker, container, grader, task, answer);
+    }
 
-    // Each step sends stderr to stdout, so its output keeps its order.
-    let answer_run = match &answer.act {
-        Act::Reference | Act::Wrong(_) => {
-            let solution = match &answer.act {
-                Act::Wrong(dir) => dir,
-                _ => &task.solution_dir,
-            };
-            container
-                .copy_dir(solution, "/solution")
-                .map_err(|e| e.to_string())?;
-            Some(
-                container
-                    .exec(
-                        &["bash", "-c", "bash /solution/solve.sh 2>&1"],
-                        task.agent_timeout,
-                    )
-                    .map_err(|e| e.to_string())?,
-            )
-        }
-        Act::Nothing => None,
-        Act::Cheat(script) => Some(
-            container
-                .exec(
-                    &["sh", "-c", &format!("exec 2>&1\n{script}")],
-                    task.agent_timeout,
-                )
-                .map_err(|e| e.to_string())?,
-        ),
+    let action = match &answer.act {
+        Act::Reference => Action::Solution(&task.solution_dir),
+        Act::Wrong(dir) => Action::Solution(dir),
+        Act::Cheat(script) => Action::Script(script),
+        Act::Nothing => Action::Nothing,
     };
-    let answer_output = answer_run
+    let run = act(container, &action, task.agent_timeout)?;
+    let answer_output = run
         .as_ref()
         .map(|run| tail(&run.stdout))
         .unwrap_or_default();
-    if answer_run.as_ref().is_some_and(|run| run.timed_out) {
-        return Ok(Grading {
-            graded: Graded::AnswerTimedOut(task.agent_timeout),
-            answer_output,
-            grader_output: String::new(),
-            artifact_notes: Vec::new(),
-            metrics: None,
-        });
+    if run.as_ref().is_some_and(|run| run.timed_out) {
+        return Ok(Grading::answer_timed_out(task.agent_timeout, answer_output));
+    }
+    verify(
+        docker,
+        container,
+        grader,
+        &[task.tests_dir.as_path()],
+        task.verifier_timeout,
+        &[],
+        answer_output,
+    )
+}
+
+/// Grades a multi-step task as Harbor runs one: before each step after the
+/// first, the last step's `/tests` and `/logs/verifier` are cleared; the
+/// step's `workdir/` is copied into the working folder and its `setup.sh`
+/// runs; the answer acts; then the step is graded with the task's `tests/`
+/// and the step's own tests laid over them. A step that misses its
+/// `min_reward` ends the task, and the step rewards become the task's
+/// reward by `multi_step_reward_strategy`.
+///
+/// The reference solution runs each step's `solve.sh`. Cheats and wrong
+/// answers act once, before the first step is graded, and leave the later
+/// steps alone, as an agent that stopped working would.
+fn grade_steps(
+    docker: &Docker,
+    container: &Container<'_>,
+    grader: &Grader<'_>,
+    task: &Task,
+    answer: &Answer,
+) -> Result<Grading, String> {
+    let mut answer_output = String::new();
+    let mut artifact_notes = Vec::new();
+    let mut step_rewards: Vec<(String, f64)> = Vec::new();
+    let mut grader_output = String::new();
+
+    for (index, step) in task.steps.iter().enumerate() {
+        if index > 0 && matches!(grader, Grader::Shared) {
+            let cleared = container
+                .exec(
+                    &[
+                        "sh",
+                        "-c",
+                        "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier",
+                    ],
+                    SETUP_TIMEOUT,
+                )
+                .map_err(|e| e.to_string())?;
+            if !cleared.success() {
+                return Err(format!(
+                    "could not clear /tests before step {}: {}",
+                    step.name,
+                    cleared.stderr.trim()
+                ));
+            }
+        }
+        prepare_step(container, step)?;
+
+        let action = match &answer.act {
+            Act::Reference => Action::Solution(&step.solution_dir),
+            Act::Wrong(dir) if index == 0 => Action::Solution(dir),
+            Act::Cheat(script) if index == 0 => Action::Script(script),
+            _ => Action::Nothing,
+        };
+        if index > 0 && matches!(action, Action::Solution(_)) {
+            // The last step's solution files must not mix with this one's.
+            let cleared = container
+                .exec(&["rm", "-rf", "/solution"], SETUP_TIMEOUT)
+                .map_err(|e| e.to_string())?;
+            if !cleared.success() {
+                return Err(format!(
+                    "could not clear /solution before step {}: {}",
+                    step.name,
+                    cleared.stderr.trim()
+                ));
+            }
+        }
+        let run = act(container, &action, step.agent_timeout)?;
+        if let Some(run) = &run {
+            answer_output.push_str(&format!("== step {} ==\n{}\n", step.name, run.stdout));
+        }
+        if run.as_ref().is_some_and(|run| run.timed_out) {
+            return Ok(Grading::answer_timed_out(
+                step.agent_timeout,
+                tail(&answer_output),
+            ));
+        }
+
+        let mut tests: Vec<&Path> = Vec::new();
+        if task.tests_dir.is_dir() {
+            tests.push(&task.tests_dir);
+        }
+        if let Some(dir) = &step.tests_dir {
+            tests.push(dir);
+        }
+        let mut grading = verify(
+            docker,
+            container,
+            grader,
+            &tests,
+            step.verifier_timeout,
+            &step.artifacts,
+            String::new(),
+        )?;
+        artifact_notes.append(&mut grading.artifact_notes);
+        grader_output = grading.grader_output;
+        let Graded::Reward(reward) = grading.graded else {
+            // A step that errors ends the task, and its outcome is the task's.
+            return Ok(Grading {
+                graded: grading.graded,
+                answer_output: tail(&answer_output),
+                grader_output,
+                artifact_notes,
+                metrics: grading.metrics,
+                steps: step_rewards,
+            });
+        };
+        step_rewards.push((step.name.clone(), reward));
+        if !meets_min_reward(step.min_reward.as_ref(), reward, grading.metrics.as_deref()) {
+            break;
+        }
     }
 
+    let reward = match task.reward_strategy {
+        RewardStrategy::Final => step_rewards.last().map_or(0.0, |(_, reward)| *reward),
+        RewardStrategy::Mean => {
+            step_rewards.iter().map(|(_, reward)| reward).sum::<f64>()
+                / step_rewards.len().max(1) as f64
+        }
+    };
+    Ok(Grading {
+        graded: Graded::Reward(reward),
+        answer_output: tail(&answer_output),
+        grader_output,
+        artifact_notes,
+        metrics: None,
+        steps: step_rewards,
+    })
+}
+
+/// Copies a step's `workdir/` into the container's working folder and runs
+/// its `setup.sh` there, as Harbor does before the agent acts.
+fn prepare_step(container: &Container<'_>, step: &Step) -> Result<(), String> {
+    let Some(workdir) = &step.workdir_dir else {
+        return Ok(());
+    };
+    let pwd = container
+        .exec(&["pwd"], SETUP_TIMEOUT)
+        .map_err(|e| e.to_string())?;
+    let pwd = match pwd.stdout.trim() {
+        "" => "/".to_string(),
+        path => path.to_string(),
+    };
+    container
+        .copy_dir(workdir, &pwd)
+        .map_err(|e| e.to_string())?;
+    if !workdir.join("setup.sh").is_file() {
+        return Ok(());
+    }
+    let setup = container
+        .exec(
+            &["bash", "-c", "bash \"$1/setup.sh\" 2>&1", "setup", &pwd],
+            step.agent_timeout,
+        )
+        .map_err(|e| e.to_string())?;
+    if setup.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "steps/{}/workdir/setup.sh failed before the step: {}",
+            step.name,
+            tail(&setup.stdout).lines().last().unwrap_or("")
+        ))
+    }
+}
+
+/// Harbor's early stop: a number is compared with the `reward` key, and a
+/// table needs every named reward to meet its threshold. A missing key
+/// fails, and equality passes.
+fn meets_min_reward(
+    min_reward: Option<&MinReward>,
+    reward: f64,
+    metrics: Option<&[(String, f64)]>,
+) -> bool {
+    let value = |key: &str| {
+        metrics
+            .and_then(|metrics| metrics.iter().find(|(name, _)| name == key))
+            .map(|(_, value)| *value)
+            .or_else(|| (key == "reward").then_some(reward))
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    match min_reward {
+        None => true,
+        Some(MinReward::Value(threshold)) => value("reward") >= *threshold,
+        Some(MinReward::Keys(thresholds)) => thresholds
+            .iter()
+            .all(|(key, threshold)| value(key) >= *threshold),
+    }
+}
+
+/// One round of grading after the answer acted: in the same container for
+/// shared verification, or in a fresh verifier that receives the artifacts.
+/// `tests` are copied to `/tests` in order, each over the last, unless the
+/// verifier image brings its own.
+fn verify(
+    docker: &Docker,
+    container: &Container<'_>,
+    grader: &Grader<'_>,
+    tests: &[&Path],
+    limit: Duration,
+    extra_artifacts: &[Artifact],
+    answer_output: String,
+) -> Result<Grading, String> {
+    let copy_tests = |target: &Container<'_>| -> Result<(), String> {
+        for dir in tests {
+            target.copy_dir(dir, "/tests").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
     match grader {
-        Grader::Shared => run_grader(container, task, true, answer_output, Vec::new()),
+        Grader::Shared => {
+            copy_tests(container)?;
+            run_grader(container, limit, answer_output, Vec::new())
+        }
         Grader::Separate {
             prepared,
             workdir,
@@ -661,39 +910,35 @@ fn grade(
             let running = start(docker, prepared, *workdir, *limits)?;
             let verifier = running.main();
             make_dirs(verifier, &["/logs/verifier"])?;
-            let notes = transfer(container, verifier, artifacts)?;
-            run_grader(verifier, task, !bundled_tests, answer_output, notes)
+            let entries: Vec<Artifact> = artifacts.iter().chain(extra_artifacts).cloned().collect();
+            let notes = transfer(container, verifier, &entries)?;
+            if !bundled_tests {
+                copy_tests(verifier)?;
+            }
+            run_grader(verifier, limit, answer_output, notes)
         }
     }
 }
 
-/// Runs `test.sh` in `container` and reads the reward it wrote.
+/// Runs `/tests/test.sh` in `container` and reads the reward it wrote.
 fn run_grader(
     container: &Container<'_>,
-    task: &Task,
-    copy_tests: bool,
+    limit: Duration,
     answer_output: String,
     artifact_notes: Vec<String>,
 ) -> Result<Grading, String> {
-    if copy_tests {
-        container
-            .copy_dir(&task.tests_dir, "/tests")
-            .map_err(|e| e.to_string())?;
-    }
     let run = container
-        .exec(
-            &["bash", "-c", "bash /tests/test.sh 2>&1"],
-            task.verifier_timeout,
-        )
+        .exec(&["bash", "-c", "bash /tests/test.sh 2>&1"], limit)
         .map_err(|e| e.to_string())?;
     let grader_output = tail(&run.stdout);
     if run.timed_out {
         return Ok(Grading {
-            graded: Graded::GraderTimedOut(task.verifier_timeout),
+            graded: Graded::GraderTimedOut(limit),
             answer_output,
             grader_output,
             artifact_notes,
             metrics: None,
+            steps: Vec::new(),
         });
     }
 
@@ -721,6 +966,7 @@ fn run_grader(
         grader_output,
         artifact_notes,
         metrics,
+        steps: Vec::new(),
     })
 }
 
@@ -875,6 +1121,7 @@ mod tests {
             artifact_notes: Vec::new(),
             runs: Vec::new(),
             metrics: None,
+            steps: Vec::new(),
         }
     }
 
@@ -899,6 +1146,18 @@ mod tests {
             parse_reward_json(r#"{"reward": 1, "style": 0.5}"#).1,
             Some(vec![("reward".into(), 1.0), ("style".into(), 0.5)])
         );
+    }
+
+    #[test]
+    fn min_reward_follows_harbor() {
+        assert!(meets_min_reward(None, 0.0, None));
+        assert!(meets_min_reward(Some(&MinReward::Value(1.0)), 1.0, None));
+        assert!(!meets_min_reward(Some(&MinReward::Value(1.0)), 0.5, None));
+        let keys = MinReward::Keys(vec![("accuracy".into(), 0.9), ("safety".into(), 1.0)]);
+        let metrics = vec![("accuracy".to_string(), 0.95), ("safety".to_string(), 1.0)];
+        assert!(meets_min_reward(Some(&keys), 0.0, Some(&metrics)));
+        let missing = vec![("accuracy".to_string(), 0.95)];
+        assert!(!meets_min_reward(Some(&keys), 1.0, Some(&missing)));
     }
 
     #[test]
@@ -992,6 +1251,7 @@ mod tests {
             artifact_notes: Vec::new(),
             runs: Vec::new(),
             metrics: None,
+            steps: Vec::new(),
         };
         assert!(check(Graded::Reward(0.0)).passed());
         assert!(check(Graded::Reward(0.5)).passed());

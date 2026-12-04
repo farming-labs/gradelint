@@ -247,20 +247,108 @@ fn compose_yml_is_not_read_by_harbor() {
     assert!(text.contains("so rename docker-compose.yml"), "{text}");
 }
 
+/// Writes a two-step task: steps one and two, each complete.
+fn write_steps(dir: &Path, toml: &str) {
+    fs::create_dir_all(dir.join("environment")).unwrap();
+    fs::write(dir.join("environment/Dockerfile"), "FROM alpine:3.20\n").unwrap();
+    fs::write(dir.join("task.toml"), toml).unwrap();
+    for step in ["one", "two"] {
+        let step_dir = dir.join("steps").join(step);
+        fs::create_dir_all(step_dir.join("solution")).unwrap();
+        fs::create_dir_all(step_dir.join("tests")).unwrap();
+        fs::write(step_dir.join("instruction.md"), "Do it.\n").unwrap();
+        fs::write(step_dir.join("solution/solve.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(step_dir.join("tests/test.sh"), "#!/bin/sh\n").unwrap();
+    }
+}
+
 #[test]
-fn multi_step_tasks_are_unsupported_not_broken() {
+fn multi_step_tasks_pass_layout() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("task.toml"), "").unwrap();
-    fs::create_dir_all(dir.path().join("steps/first/tests")).unwrap();
+    write_steps(
+        dir.path(),
+        "multi_step_reward_strategy = \"final\"\n\
+         [[steps]]\nname = \"one\"\nmin_reward = 1.0\n\
+         [[steps]]\nname = \"two\"\n",
+    );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+    assert!(!text.contains("missing instruction.md"), "{text}");
+}
+
+#[test]
+fn every_step_needs_its_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(
+        dir.path(),
+        "[[steps]]\nname = \"one\"\n[[steps]]\nname = \"two\"\n[[steps]]\nname = \"three\"\n",
+    );
+    fs::remove_file(dir.path().join("steps/two/instruction.md")).unwrap();
+    fs::remove_file(dir.path().join("steps/two/solution/solve.sh")).unwrap();
+    fs::remove_file(dir.path().join("steps/two/tests/test.sh")).unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("missing steps/two/instruction.md"), "{text}");
+    assert!(
+        text.contains("missing steps/two/solution/solve.sh"),
+        "{text}"
+    );
+    assert!(text.contains("missing steps/two/tests/test.sh"), "{text}");
+    assert!(
+        text.contains("[[steps]] name \"three\" has no steps/three/ folder"),
+        "{text}"
+    );
+}
+
+#[test]
+fn shared_tests_stand_in_for_a_step_grader() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(
+        dir.path(),
+        "[[steps]]\nname = \"one\"\n[[steps]]\nname = \"two\"\n",
+    );
+    fs::remove_file(dir.path().join("steps/two/tests/test.sh")).unwrap();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(dir.path().join("tests/test.sh"), "#!/bin/sh\n").unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+}
+
+#[test]
+fn steps_folder_needs_declared_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(dir.path(), "");
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("task.toml declares no [[steps]]"), "{text}");
+}
+
+#[test]
+fn per_step_verifier_environments_are_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(
+        dir.path(),
+        "[[steps]]\nname = \"one\"\n[steps.verifier]\nenvironment_mode = \"separate\"\n\
+         [[steps]]\nname = \"two\"\n",
+    );
 
     let output = check(&[dir.path()]);
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("multi-step tasks (steps/) are not supported yet"),
+        text.contains("step one: per-step verifier environments"),
         "{text}"
     );
-    assert!(!text.contains("missing tests/test.sh"), "{text}");
 }
 
 #[test]

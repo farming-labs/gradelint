@@ -9,6 +9,7 @@
 - Containers run with the task's `[environment]` `cpus` and `memory_mb`, and a separate verifier uses `[verifier.environment]`'s when that table exists. CPUs are capped at the Docker host's count. A `cpus` or `memory_mb` that isn't a positive number is reported in `task.toml`.
 - `--runs N` grades each answer N times. A check passes only when every run does, and checks report each run and whether the verdict was flaky.
 - Docker Compose environments. `environment/docker-compose.yaml` (and `tests/docker-compose.yaml` for a separate verifier) starts as in Harbor: a `main` service from the folder's Dockerfile or `docker_image`, with the task's file layered on top. Each answer gets its own project. Artifacts from services other than `main` are still unsupported.
+- Multi-step tasks. `[[steps]]` run in order as in Harbor: step `workdir/` and `setup.sh`, shared `tests/` overlaid by each step's tests, `min_reward` early stopping, and `multi_step_reward_strategy`. The reference runs each step's solution; cheats and wrong answers act before the first step. Checks list step rewards under `steps`. New problem code `invalid_steps`. Per-step verifier environments are still unsupported.
 - New problem code `invalid_artifact` for an `artifacts` entry that isn't an absolute path or contains `..`.
 
 ## 0.1.0

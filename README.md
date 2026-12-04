@@ -260,6 +260,8 @@ The grader's reward comes from `/logs/verifier/reward.json` when it writes one, 
 
 A folder with `docker-compose.yaml` is started the way Harbor starts it: a `main` service built from the folder's Dockerfile, or running `[environment] docker_image`, kept alive with `sleep infinity`, with the task's compose file layered on top so it can add services or override `main`. Answers act and graders run in `main`. Every answer gets its own compose project, removed with `docker compose down` afterwards.
 
+A multi-step task runs its `[[steps]]` in order in one environment, as Harbor runs it. Before each step after the first, the last step's `/tests` and `/logs/verifier` are cleared. The step's `workdir/` is copied into the working folder and its `setup.sh` runs. The answer acts, and the step is graded with the task's `tests/` and the step's own tests laid over them. A step that misses its `min_reward` ends the task. The step rewards become the task's reward by `multi_step_reward_strategy`: the mean (the default) or the final step's. The reference solution runs each step's `solution/solve.sh`. Cheats and wrong answers act once, before the first step is graded, like an agent that then stops working. JSON checks list each graded step's reward under `steps`.
+
 Containers get the task's `[environment] cpus` and `memory_mb` as `docker run --cpus` and `--memory` (a separate verifier takes them from `[verifier.environment]` when it has that table). A CPU request above what the Docker host has is lowered to the host's count, because Docker refuses to start the container otherwise. `storage_mb` and `gpus` are not applied.
 
 `--runs N` grades every answer N times, each in fresh containers. A check passes only when every run does, and a check whose verdict changes between runs is marked flaky.
@@ -275,7 +277,8 @@ gradelint labels the images it builds with `gradelint`. Remove them with `docker
 | Separate verification, with `artifacts`, `[verifier.environment] docker_image`, or `tests/Dockerfile` | Supported |
 | `environment/docker-compose.yaml` and `tests/docker-compose.yaml` | Supported |
 | Artifacts collected from a compose service other than `main` | Not yet; reported as unchecked (exit `1`) |
-| Multi-step tasks (`steps/`) | Not yet; reported as unchecked (exit `1`) |
+| Multi-step tasks (`[[steps]]` and `steps/`) | Supported |
+| Per-step verifier environments (`[steps.verifier] environment_mode` or `environment`) | Not yet; reported as unchecked (exit `1`) |
 | Rewards in `/logs/verifier/reward.json` | Supported |
 | `[environment] cpus` and `memory_mb` | Applied to each container |
 
