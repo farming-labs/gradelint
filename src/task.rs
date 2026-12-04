@@ -195,14 +195,34 @@ struct EnvironmentSection {
 }
 
 impl EnvironmentSection {
-    fn resources(&self) -> Resources {
+    /// The limits in this table. A value Harbor would reject is reported
+    /// rather than read as "no limit", which would grade under different
+    /// constraints than Harbor.
+    fn resources(&self, table: &str, problems: &mut Vec<Problem>) -> Resources {
         let cpus = match &self.cpus {
+            None => None,
             Some(toml::Value::Integer(cpus)) => Some(*cpus as f64),
             Some(toml::Value::Float(cpus)) => Some(*cpus),
-            _ => None,
+            Some(_) => Some(f64::NAN),
         };
+        let cpus = match cpus {
+            Some(cpus) if !(cpus.is_finite() && cpus > 0.0) => {
+                problems.push(Problem::new(
+                    ProblemCode::InvalidTaskToml,
+                    format!("{table} cpus must be a positive number"),
+                ));
+                None
+            }
+            cpus => cpus,
+        };
+        if self.memory_mb == Some(0) {
+            problems.push(Problem::new(
+                ProblemCode::InvalidTaskToml,
+                format!("{table} memory_mb must be a positive number"),
+            ));
+        }
         Resources {
-            cpus: cpus.filter(|cpus| cpus.is_finite() && *cpus > 0.0),
+            cpus,
             memory_mb: self.memory_mb.filter(|memory| *memory > 0),
         }
     }
@@ -353,6 +373,7 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
     let agent_timeout = timeout(config.agent.timeout_sec, DEFAULT_AGENT_TIMEOUT);
     let verifier_timeout = timeout(config.verifier.timeout_sec, DEFAULT_VERIFIER_TIMEOUT);
 
+    let resources = config.environment.resources("[environment]", &mut problems);
     let verifier = match verifier_definition {
         Some((environment, bundled_tests)) => Verifier::Separate(SeparateVerifier {
             environment,
@@ -364,17 +385,14 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
                 None => config.environment.workdir.clone(),
             },
             artifacts,
-            resources: config
-                .verifier
-                .environment
-                .as_ref()
-                .unwrap_or(&config.environment)
-                .resources(),
+            resources: match &config.verifier.environment {
+                Some(section) => section.resources("[verifier.environment]", &mut problems),
+                None => resources,
+            },
         }),
         None => Verifier::Shared,
     };
 
-    let resources = config.environment.resources();
     match environment {
         Some(environment) if problems.is_empty() => Ok(Task {
             root: root.to_path_buf(),

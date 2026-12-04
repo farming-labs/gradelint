@@ -364,3 +364,21 @@ fn unreadable_wrong_folder_is_reported() {
     assert_eq!(output.status.code(), Some(3), "{text}");
     assert!(text.contains("could not read wrong/"), "{text}");
 }
+
+#[test]
+fn limits_must_be_positive_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "[environment]\ncpus = \"two\"\nmemory_mb = 0\n");
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(
+        text.contains("[environment] cpus must be a positive number"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[environment] memory_mb must be a positive number"),
+        "{text}"
+    );
+}

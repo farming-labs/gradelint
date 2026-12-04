@@ -6,7 +6,7 @@
 - When a check fails in a separate verifier, the report lists each declared artifact that was missing and each member that was left out. JSON: `tasks[].verifier_mode` and `checks[].artifact_notes`.
 - Task-specific wrong answers. Each `wrong/<name>/solve.sh` runs like the reference solution, and the grader must give it less than full reward. Checks gain an `expect` key (`full`, `nothing`, `below_full`), and `expected_reward` is `null` for `below_full`. A wrong answer without `solve.sh` or with an unusual name is reported as `invalid_wrong_answer`.
 - `reward.json` is read, and preferred over `reward.txt` as in Harbor: its `reward` key, else its only key, else the mean. Checks report every key under `rewards`.
-- Containers run with the task's `cpus` and `memory_mb`. CPUs are capped at the Docker host's count.
+- Containers run with the task's `[environment]` `cpus` and `memory_mb`, and a separate verifier uses `[verifier.environment]`'s when that table exists. CPUs are capped at the Docker host's count. A `cpus` or `memory_mb` that isn't a positive number is reported in `task.toml`.
 - `--runs N` grades each answer N times. A check passes only when every run does, and checks report each run and whether the verdict was flaky.
 - New problem code `invalid_artifact` for an `artifacts` entry that isn't an absolute path or contains `..`.
 

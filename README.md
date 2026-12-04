@@ -217,7 +217,7 @@ $ gradelint check ./tasks/broken-task --json
 | `tasks[].checks[].id` | `reference`, `nothing`, `pytest-shim`, `pytest-plugin`, `uv-shim`, or `wrong:<name>` for a task's own wrong answer |
 | `tasks[].checks[].expect` | `full`, `nothing`, or `below_full`; `expected_reward` is `null` for `below_full` |
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
-| `tasks[].checks[].rewards` | Every key of `reward.json` when the grader wrote one, else `null` |
+| `tasks[].checks[].rewards` | Every key of `reward.json` when the grader wrote an object, else `null` |
 | `tasks[].checks[].runs` | With `--runs` above 1: each run's `outcome` and `reward`. `reward` and `outcome` describe the first run that failed, or the last run |
 | `tasks[].checks[].flaky` | `true` when some runs passed and others failed |
 | `tasks[].checks[].artifact_notes` | With a separate verifier: each declared artifact that was missing, and each member left out because it was unsafe |
@@ -240,7 +240,7 @@ Each answer gets a fresh container and follows Harbor's verification order:
 3. Run the grader:
    - **Shared verification** (the default): copy `tests/` to `/tests` in the same container and run `test.sh`.
    - **Separate verification** (`[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table): start a fresh verifier container and copy in `/logs/artifacts/` and every path in `artifacts`, each at its original path. Then copy `tests/` to `/tests`, unless the verifier image brings its own, and run `test.sh` there.
-4. Read `/logs/verifier/reward.txt` and compare it with the reward the answer should earn.
+4. Read `/logs/verifier/reward.json`, or `reward.txt` when there is no JSON, and compare the reward with the one the answer should earn.
 5. Remove the containers.
 
 The verifier image follows Harbor's order: `[verifier.environment] docker_image`, then `tests/Dockerfile` (both bring their own `/tests`), then the agent's image or `environment/Dockerfile`. Artifacts are rebuilt the way Harbor's tarfile `data` filter rebuilds them: setuid and setgid bits and group or other write bits are cleared, and devices, FIFOs, and links that point outside the artifact are left out. A folder artifact with `exclude` patterns is archived with `tar --exclude` inside the agent's container, as Harbor does.

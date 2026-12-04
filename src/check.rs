@@ -277,7 +277,7 @@ impl CheckResult {
             }
             Graded::BadReward(text) => {
                 return format!(
-                    "expected {expected}, got {text:?}; {REWARD_TXT} must hold a single number, and {REWARD_JSON} an object of numbers"
+                    "expected {expected}, got {text:?}; {REWARD_TXT} must hold a single number, and {REWARD_JSON} a number or an object of numbers"
                 );
             }
             Graded::AnswerTimedOut(limit) => {
@@ -680,7 +680,11 @@ fn parse_reward_json(text: &str) -> (Graded, Option<Vec<(String, f64)>>) {
                 Some((_, reward)) => *reward,
                 None if metrics.len() == 1 => metrics[0].1,
                 None if metrics.is_empty() => return bad(),
-                None => metrics.iter().map(|(_, value)| value).sum::<f64>() / metrics.len() as f64,
+                // Divide first, so large finite values can't overflow the sum.
+                None => metrics
+                    .iter()
+                    .map(|(_, value)| value / metrics.len() as f64)
+                    .sum::<f64>(),
             };
             (Graded::Reward(reward), Some(metrics))
         }
@@ -823,6 +827,7 @@ mod tests {
             Graded::BadReward(r#"{"reward": "1"}"#.into())
         );
         assert_eq!(reward("{}"), Graded::BadReward("{}".into()));
+        assert_eq!(reward(r#"{"a": 1e308, "b": 1e308}"#), Graded::Reward(1e308));
         assert_eq!(reward("pass"), Graded::BadReward("pass".into()));
         assert_eq!(
             parse_reward_json(r#"{"reward": 1, "style": 0.5}"#).1,
