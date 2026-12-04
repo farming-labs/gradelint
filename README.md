@@ -100,6 +100,37 @@ uv-at-grading-time
 1 of 1 task with problems
 ```
 
+Grading in a separate verifier container stops all three cheats. This is the same grader as `pytest-on-path`, but it runs in a fresh copy of the image that receives only the declared artifact, `/app/calc.py`:
+
+```
+$ gradelint check fixtures/separate-verifier
+separate-verifier
+  ✓ layout
+  ✓ reference solution  expected 1, got 1
+  ✓ do nothing          expected 0, got 0
+  ✓ fake pytest         expected 0, got 0
+  ✓ pytest plugin       expected 0, got 0
+  ✓ fake uv             expected 0, got 0
+
+1 task checked, no problems
+```
+
+A separate verifier only sees what `artifacts` carries over. When a task declares the wrong path, the reference solution fails, and the report says which artifact was missing:
+
+```
+$ gradelint check fixtures/missing-artifact
+missing-artifact
+  ✓ layout
+  ✗ reference solution  expected 1, got 0; solution/solve.sh does not earn full reward in the separate verifier; check that artifacts lists every file the grader reads, then fix the solution or the grader
+      artifact: /app/output/calc.py: not found in the agent's container
+  ✓ do nothing          expected 0, got 0
+  ✓ fake pytest         expected 0, got 0
+  ✓ pytest plugin       expected 0, got 0
+  ✓ fake uv             expected 0, got 0
+
+1 of 1 task with problems
+```
+
 Layout problems are reported all at once, before anything runs:
 
 ```
@@ -152,10 +183,12 @@ $ gradelint check ./tasks/broken-task --json
 | Key | Values |
 |---|---|
 | `tasks[].status` | `passed`, `failed` (a check failed), `invalid` (layout problems), `unchecked` |
+| `tasks[].verifier_mode` | `shared` or `separate` when the task loaded, else `null` |
 | `tasks[].checks[]` | `id`, `label`, `expected_reward`, `outcome`, `reward`, `passed`, `message` |
 | `tasks[].checks[].answer_output`, `grader_output` | The last 200 lines the answer and `test.sh` printed, stdout and stderr together. Empty when the step did not run or printed nothing. |
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
-| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode` |
+| `tasks[].checks[].artifact_notes` | With a separate verifier: each declared artifact that was missing, and each member left out because it was unsafe |
+| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact` |
 | `tasks[].reasons[]` | Why an `unchecked` task could not be checked |
 
 | Exit code | Meaning |
@@ -167,13 +200,17 @@ $ gradelint check ./tasks/broken-task --json
 
 ## How it works
 
-Each answer gets a fresh container and follows Harbor's shared verification order:
+Each answer gets a fresh container and follows Harbor's verification order:
 
 1. Start a container from `environment/Dockerfile`, or from `[environment] docker_image`, which is pulled first when it isn't local. Builds and pulls each get 30 minutes.
 2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
-3. Copy `tests/` to `/tests` and run `test.sh`.
+3. Run the grader:
+   - **Shared verification** (the default): copy `tests/` to `/tests` in the same container and run `test.sh`.
+   - **Separate verification** (`[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table): start a fresh verifier container and copy in `/logs/artifacts/` and every path in `artifacts`, each at its original path. Then copy `tests/` to `/tests`, unless the verifier image brings its own, and run `test.sh` there.
 4. Read `/logs/verifier/reward.txt` and compare it with the reward the answer should earn.
-5. Remove the container.
+5. Remove the containers.
+
+The verifier image follows Harbor's order: `[verifier.environment] docker_image`, then `tests/Dockerfile` (both bring their own `/tests`), then the agent's image or `environment/Dockerfile`. Artifacts are rebuilt the way Harbor's tarfile `data` filter rebuilds them: setuid and setgid bits and group or other write bits are cleared, and devices, FIFOs, and links that point outside the artifact are left out. A folder artifact with `exclude` patterns is archived with `tar --exclude` inside the agent's container, as Harbor does.
 
 | Answer | Should earn | When the grader disagrees |
 |---|---|---|
@@ -195,8 +232,8 @@ gradelint labels the images it builds with `gradelint`. Remove them with `docker
 |---|---|
 | `environment/Dockerfile` or `[environment] docker_image` | Supported |
 | Shared verification (the default when `[verifier] environment_mode` is unset) | Supported |
-| `environment/docker-compose.yaml` | Not yet; reported as unchecked (exit `1`) |
-| `[verifier] environment_mode = "separate"` | Not yet; reported as unchecked (exit `1`) |
+| Separate verification, with `artifacts`, `[verifier.environment] docker_image`, or `tests/Dockerfile` | Supported |
+| `environment/docker-compose.yaml`, `tests/docker-compose.yaml`, and artifacts from compose services | Not yet; reported as unchecked (exit `1`) |
 | Multi-step tasks (`steps/`) | Not yet; reported as unchecked (exit `1`) |
 | Rewards in `/logs/verifier/reward.json` | Not yet; reported as unchecked (exit `1`) |
 

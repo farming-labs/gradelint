@@ -1,0 +1,17 @@
+# Defect: the solution fixes /app/calc.py, but the task carries over
+# /app/output/calc.py, so the separate verifier grades the unfixed file.
+artifacts = ["/app/output/calc.py"]
+
+[task]
+name = "gradelint/missing-artifact"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+environment_mode = "separate"
+
+[environment]
+cpus = 1
+memory_mb = 512

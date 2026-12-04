@@ -244,3 +244,68 @@ fn json_report_carries_each_check() {
     assert!(grader_output.contains("1 failed"), "{grader_output}");
     assert_eq!(checks[1]["answer_output"], "");
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn separate_verifier_stops_the_cheats_that_fool_shared_grading() {
+    // The same grader that pytest-on-path runs, moved to a fresh container
+    // that receives only /app/calc.py.
+    let (code, text) = check("separate-verifier");
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake pytest", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "pytest plugin", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn verifier_image_grades_with_its_own_tests() {
+    let (code, text) = check("verifier-image");
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn undeclared_output_fails_the_reference_in_a_separate_verifier() {
+    let (code, text) = check("missing-artifact");
+    assert_eq!(code, Some(3), "{text}");
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "reference solution",
+            "expected 1, got 0; solution/solve.sh does not earn full reward in the separate verifier; check that artifacts lists every file the grader reads",
+        ),
+    );
+    assert_has(
+        &text,
+        "      artifact: /app/output/calc.py: not found in the agent's container",
+    );
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn json_report_names_the_verifier_mode() {
+    for (fixture, mode) in [("separate-verifier", "separate"), ("good-task", "shared")] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join(fixture);
+        let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+            .arg("check")
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .expect("gradelint binary runs");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let task = &report["tasks"][0];
+        assert_eq!(task["verifier_mode"], mode, "{task:#}");
+        for check in task["checks"].as_array().unwrap() {
+            assert_eq!(check["artifact_notes"], serde_json::json!([]), "{check:#}");
+        }
+    }
+}

@@ -56,6 +56,7 @@ fn task_json(report: &TaskReport) -> Value {
     json!({
         "name": report.name,
         "path": report.root.display().to_string(),
+        "verifier_mode": report.verifier_mode,
         "status": status,
         "layout_ok": layout_ok,
         "checks": checks,
@@ -82,5 +83,6 @@ fn check_json(result: &CheckResult) -> Value {
         "message": result.describe(),
         "answer_output": result.answer_output,
         "grader_output": result.grader_output,
+        "artifact_notes": result.artifact_notes,
     })
 }
