@@ -346,7 +346,40 @@ fn per_step_verifier_environments_are_unsupported() {
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(
-        text.contains("step one: per-step verifier environments"),
+        text.contains("step one: a per-step verifier environment or a mode other than the task's"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_step_may_restate_the_task_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(
+        dir.path(),
+        "[[steps]]\nname = \"one\"\n[steps.verifier]\nenvironment_mode = \"shared\"\n\
+         [[steps]]\nname = \"two\"\n",
+    );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+}
+
+#[test]
+fn step_names_must_be_unique_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    write_steps(
+        dir.path(),
+        "[[steps]]\nname = \"one\"\n[[steps]]\nname = \"one\"\n[[steps]]\nname = \"..\"\n",
+    );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("name \"one\" appears twice"), "{text}");
+    assert!(
+        text.contains("name \"..\" has no steps/../ folder"),
         "{text}"
     );
 }

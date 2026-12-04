@@ -452,14 +452,14 @@ fn multi_step_task_is_graded_step_by_step() {
     assert_eq!(
         checks[0]["steps"],
         serde_json::json!([
-            { "name": "write", "reward": 1.0 },
-            { "name": "append", "reward": 1.0 }
+            { "name": "write", "outcome": "reward", "reward": 1.0 },
+            { "name": "append", "outcome": "reward", "reward": 1.0 }
         ])
     );
     // Doing nothing fails step one, and min_reward stops the task there.
     assert_eq!(
         checks[1]["steps"],
-        serde_json::json!([{ "name": "write", "reward": 0.0 }])
+        serde_json::json!([{ "name": "write", "outcome": "reward", "reward": 0.0 }])
     );
 }
 

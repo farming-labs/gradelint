@@ -442,6 +442,7 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
         steps(
             root,
             &config,
+            separate,
             bundled_tests,
             (agent_timeout, verifier_timeout),
             &mut problems,
@@ -509,6 +510,7 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
 fn steps(
     root: &Path,
     config: &TaskToml,
+    separate: bool,
     bundled_tests: bool,
     (agent_timeout, verifier_timeout): (Duration, Duration),
     problems: &mut Vec<Problem>,
@@ -522,10 +524,19 @@ fn steps(
     }
     let shared_grader = root.join("tests/test.sh").is_file();
     let mut steps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for section in &config.steps {
         let name = section.name.as_str();
+        if !seen.insert(name) {
+            problems.push(Problem::new(
+                ProblemCode::InvalidSteps,
+                format!("[[steps]] name {name:?} appears twice; each step runs once, from its own folder"),
+            ));
+            continue;
+        }
         let dir = root.join("steps").join(name);
-        let valid_name = !name.is_empty()
+        // "." and ".." would name steps/ or the task itself.
+        let valid_name = !matches!(name, "" | "." | "..")
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
@@ -536,11 +547,27 @@ fn steps(
             ));
             continue;
         }
-        if section.verifier.environment_mode.is_some() || section.verifier.environment.is_some() {
+        // A step may restate the task's mode; only a different mode or its
+        // own verifier environment needs per-step support.
+        let step_separate = match section.verifier.environment_mode.as_deref() {
+            Some("separate") => true,
+            Some("shared") => false,
+            Some(other) => {
+                problems.push(Problem::new(
+                    ProblemCode::InvalidVerifierMode,
+                    format!(
+                        "step {name}: environment_mode = \"{other}\" is not a Harbor mode; use \"shared\" or \"separate\""
+                    ),
+                ));
+                separate
+            }
+            None => separate || section.verifier.environment.is_some(),
+        };
+        if section.verifier.environment.is_some() || step_separate != separate {
             problems.push(Problem::new(
                 ProblemCode::UnsupportedSteps,
                 format!(
-                    "step {name}: per-step verifier environments ([steps.verifier] environment_mode or environment) are not supported yet"
+                    "step {name}: a per-step verifier environment or a mode other than the task's is not supported yet"
                 ),
             ));
         }

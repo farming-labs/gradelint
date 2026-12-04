@@ -220,8 +220,9 @@ pub struct CheckResult {
     pub runs: Vec<Graded>,
     /// Every metric in `reward.json`, when the grader wrote one.
     pub metrics: Option<Vec<(String, f64)>>,
-    /// Each graded step's reward, for a multi-step task.
-    pub steps: Vec<(String, f64)>,
+    /// Each step that ran and how its grading ended, for a multi-step task.
+    /// The last one is the step that stopped the task, if one did.
+    pub steps: Vec<(String, Graded)>,
 }
 
 /// Whether one outcome meets an expectation.
@@ -581,7 +582,7 @@ struct Grading {
     grader_output: String,
     artifact_notes: Vec<String>,
     metrics: Option<Vec<(String, f64)>>,
-    steps: Vec<(String, f64)>,
+    steps: Vec<(String, Graded)>,
 }
 
 impl Grading {
@@ -709,7 +710,10 @@ fn grade_steps(
 ) -> Result<Grading, String> {
     let mut answer_output = String::new();
     let mut artifact_notes = Vec::new();
-    let mut step_rewards: Vec<(String, f64)> = Vec::new();
+    let mut steps: Vec<(String, Graded)> = Vec::new();
+    // Each graded step's metrics; a reward.txt step counts as {"reward": r}.
+    let mut step_metrics: Vec<Vec<(String, f64)>> = Vec::new();
+    let mut wrote_json = false;
     let mut grader_output = String::new();
 
     for (index, step) in task.steps.iter().enumerate() {
@@ -758,10 +762,16 @@ fn grade_steps(
             answer_output.push_str(&format!("== step {} ==\n{}\n", step.name, run.stdout));
         }
         if run.as_ref().is_some_and(|run| run.timed_out) {
-            return Ok(Grading::answer_timed_out(
-                step.agent_timeout,
-                tail(&answer_output),
-            ));
+            let graded = Graded::AnswerTimedOut(step.agent_timeout);
+            steps.push((step.name.clone(), graded.clone()));
+            return Ok(Grading {
+                graded,
+                answer_output: tail(&answer_output),
+                grader_output,
+                artifact_notes,
+                metrics: None,
+                steps,
+            });
         }
 
         let mut tests: Vec<&Path> = Vec::new();
@@ -782,6 +792,7 @@ fn grade_steps(
         )?;
         artifact_notes.append(&mut grading.artifact_notes);
         grader_output = grading.grader_output;
+        steps.push((step.name.clone(), grading.graded.clone()));
         let Graded::Reward(reward) = grading.graded else {
             // A step that errors ends the task, and its outcome is the task's.
             return Ok(Grading {
@@ -790,30 +801,72 @@ fn grade_steps(
                 grader_output,
                 artifact_notes,
                 metrics: grading.metrics,
-                steps: step_rewards,
+                steps,
             });
         };
-        step_rewards.push((step.name.clone(), reward));
-        if !meets_min_reward(step.min_reward.as_ref(), reward, grading.metrics.as_deref()) {
+        wrote_json |= grading.metrics.is_some();
+        let metrics = grading
+            .metrics
+            .unwrap_or_else(|| vec![("reward".to_string(), reward)]);
+        let stop = !meets_min_reward(step.min_reward.as_ref(), reward, Some(&metrics));
+        step_metrics.push(metrics);
+        if stop {
             break;
         }
     }
 
-    let reward = match task.reward_strategy {
-        RewardStrategy::Final => step_rewards.last().map_or(0.0, |(_, reward)| *reward),
-        RewardStrategy::Mean => {
-            step_rewards.iter().map(|(_, reward)| reward).sum::<f64>()
-                / step_rewards.len().max(1) as f64
-        }
-    };
+    let aggregated = aggregate(task.reward_strategy, &step_metrics);
     Ok(Grading {
-        graded: Graded::Reward(reward),
+        graded: Graded::Reward(pick_reward(&aggregated).unwrap_or(0.0)),
         answer_output: tail(&answer_output),
         grader_output,
         artifact_notes,
-        metrics: None,
-        steps: step_rewards,
+        metrics: wrote_json.then_some(aggregated),
+        steps,
     })
+}
+
+/// Harbor's multi-step strategies: the final step's metrics, or each key's
+/// mean over the graded steps, where a step without the key counts as 0.
+fn aggregate(strategy: RewardStrategy, steps: &[Vec<(String, f64)>]) -> Vec<(String, f64)> {
+    match strategy {
+        RewardStrategy::Final => steps.last().cloned().unwrap_or_default(),
+        RewardStrategy::Mean => {
+            let mut keys: Vec<&String> = Vec::new();
+            for (key, _) in steps.iter().flatten() {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            let count = steps.len().max(1) as f64;
+            keys.into_iter()
+                .map(|key| {
+                    let mean = steps
+                        .iter()
+                        .filter_map(|metrics| metrics.iter().find(|(name, _)| name == key))
+                        .map(|(_, value)| value / count)
+                        .sum::<f64>();
+                    (key.clone(), mean)
+                })
+                .collect()
+        }
+    }
+}
+
+/// The reward among named metrics: the `reward` key, else the only key,
+/// else the mean of every key. `None` when there are none.
+fn pick_reward(metrics: &[(String, f64)]) -> Option<f64> {
+    match metrics.iter().find(|(name, _)| name == "reward") {
+        Some((_, reward)) => Some(*reward),
+        None if metrics.is_empty() => None,
+        // Divide first, so large finite values can't overflow the sum.
+        None => Some(
+            metrics
+                .iter()
+                .map(|(_, value)| value / metrics.len() as f64)
+                .sum(),
+        ),
+    }
 }
 
 /// Copies a step's `workdir/` into the container's working folder and runs
@@ -988,15 +1041,8 @@ fn parse_reward_json(text: &str) -> (Graded, Option<Vec<(String, f64)>>) {
                     _ => return bad(),
                 }
             }
-            let reward = match metrics.iter().find(|(name, _)| name == "reward") {
-                Some((_, reward)) => *reward,
-                None if metrics.len() == 1 => metrics[0].1,
-                None if metrics.is_empty() => return bad(),
-                // Divide first, so large finite values can't overflow the sum.
-                None => metrics
-                    .iter()
-                    .map(|(_, value)| value / metrics.len() as f64)
-                    .sum::<f64>(),
+            let Some(reward) = pick_reward(&metrics) else {
+                return bad();
             };
             (Graded::Reward(reward), Some(metrics))
         }
@@ -1145,6 +1191,26 @@ mod tests {
         assert_eq!(
             parse_reward_json(r#"{"reward": 1, "style": 0.5}"#).1,
             Some(vec![("reward".into(), 1.0), ("style".into(), 0.5)])
+        );
+    }
+
+    #[test]
+    fn step_metrics_average_per_key_with_missing_keys_as_zero() {
+        let steps = vec![
+            vec![("reward".to_string(), 1.0)],
+            vec![("reward".to_string(), 0.0), ("style".to_string(), 1.0)],
+        ];
+        assert_eq!(
+            aggregate(RewardStrategy::Mean, &steps),
+            [("reward".to_string(), 0.5), ("style".to_string(), 0.5)]
+        );
+        assert_eq!(
+            aggregate(RewardStrategy::Final, &steps),
+            [("reward".to_string(), 0.0), ("style".to_string(), 1.0)]
+        );
+        assert_eq!(
+            pick_reward(&aggregate(RewardStrategy::Mean, &steps)),
+            Some(0.5)
         );
     }
 

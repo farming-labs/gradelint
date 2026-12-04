@@ -219,9 +219,10 @@ $ gradelint check ./tasks/broken-task --json
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
 | `tasks[].checks[].rewards` | Every key of `reward.json` when the grader wrote an object, else `null` |
 | `tasks[].checks[].runs` | With `--runs` above 1: each run's `outcome` and `reward`. `reward` and `outcome` describe the first run that failed, or the last run |
+| `tasks[].checks[].steps` | For a multi-step task: each step that ran, as `name`, `outcome`, and `reward` |
 | `tasks[].checks[].flaky` | `true` when some runs passed and others failed |
 | `tasks[].checks[].artifact_notes` | With a separate verifier: each declared artifact that was missing, and each member left out because it was unsafe |
-| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact`, `invalid_wrong_answer` |
+| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact`, `invalid_wrong_answer`, `invalid_steps` |
 | `tasks[].reasons[]` | Why an `unchecked` task could not be checked |
 
 | Exit code | Meaning |
@@ -260,7 +261,7 @@ The grader's reward comes from `/logs/verifier/reward.json` when it writes one, 
 
 A folder with `docker-compose.yaml` is started the way Harbor starts it: a `main` service built from the folder's Dockerfile, or running `[environment] docker_image`, kept alive with `sleep infinity`, with the task's compose file layered on top so it can add services or override `main`. Answers act and graders run in `main`. Every answer gets its own compose project, removed with `docker compose down` afterwards.
 
-A multi-step task runs its `[[steps]]` in order in one environment, as Harbor runs it. Before each step after the first, the last step's `/tests` and `/logs/verifier` are cleared. The step's `workdir/` is copied into the working folder and its `setup.sh` runs. The answer acts, and the step is graded with the task's `tests/` and the step's own tests laid over them. A step that misses its `min_reward` ends the task. The step rewards become the task's reward by `multi_step_reward_strategy`: the mean (the default) or the final step's. The reference solution runs each step's `solution/solve.sh`. Cheats and wrong answers act once, before the first step is graded, like an agent that then stops working. JSON checks list each graded step's reward under `steps`.
+A multi-step task runs its `[[steps]]` in order in one environment, as Harbor runs it. With shared verification, the last step's `/tests` and `/logs/verifier` are cleared before each step after the first; a separate verifier starts fresh for each step. The step's `workdir/` is copied into the working folder and its `setup.sh` runs. The answer acts, and the step is graded with the task's `tests/` and the step's own tests laid over them. A step that misses its `min_reward` ends the task. The step rewards become the task's reward by `multi_step_reward_strategy`: each key's mean over the graded steps, with a missing key counting as 0 (the default), or the final step's. The reference solution runs each step's `solution/solve.sh`. Cheats and wrong answers act once, before the first step is graded, like an agent that then stops working. JSON checks list every step that ran under `steps`, including the one that stopped the task.
 
 Containers get the task's `[environment] cpus` and `memory_mb` as `docker run --cpus` and `--memory` (a separate verifier takes them from `[verifier.environment]` when it has that table). A CPU request above what the Docker host has is lowered to the host's count, because Docker refuses to start the container otherwise. `storage_mb` and `gpus` are not applied.
 

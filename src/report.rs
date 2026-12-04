@@ -90,7 +90,10 @@ fn check_json(result: &CheckResult) -> Value {
         "steps": result
             .steps
             .iter()
-            .map(|(name, reward)| json!({ "name": name, "reward": reward }))
+            .map(|(name, graded)| {
+                let (outcome, reward) = self::outcome(graded);
+                json!({ "name": name, "outcome": outcome, "reward": reward })
+            })
             .collect::<Vec<_>>(),
     })
 }
