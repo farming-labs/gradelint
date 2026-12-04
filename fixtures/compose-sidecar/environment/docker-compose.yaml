@@ -1,0 +1,9 @@
+# Harbor's main service comes from environment/Dockerfile. This file adds a
+# second service on the same network.
+services:
+  vault:
+    image: python:3.12-slim
+    command:
+      - sh
+      - -c
+      - mkdir -p /srv && echo swordfish > /srv/password.txt && cd /srv && exec python -m http.server 8000

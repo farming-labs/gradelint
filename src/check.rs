@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::artifacts::{self, Artifact, Layout};
 use crate::cheats;
-use crate::docker::{Container, Docker, Limits, PathKind};
+use crate::docker::{ComposeStack, Container, Docker, Limits, PathKind};
 use crate::task::{self, Environment, Problem, Resources, Task, Verifier, WrongAnswer};
 
 const REWARD_TXT: &str = "/logs/verifier/reward.txt";
@@ -403,16 +403,75 @@ fn problems_status(problems: Vec<Problem>) -> TaskStatus {
     }
 }
 
+/// An environment ready to start once per answer.
+enum Prepared {
+    Image(String),
+    /// Compose builds `main` on each start, from its layer cache after the
+    /// first.
+    Compose {
+        dir: PathBuf,
+        prebuilt: Option<String>,
+    },
+}
+
 /// Builds or pulls an environment's image once per task.
-fn image(docker: &Docker, environment: &Environment, dockerfile: &str) -> Result<String, String> {
+fn prepare(
+    docker: &Docker,
+    environment: &Environment,
+    dockerfile: &str,
+) -> Result<Prepared, String> {
     match environment {
-        Environment::Dockerfile { context } => {
-            docker.build(context, dockerfile).map_err(|e| e.to_string())
-        }
+        Environment::Dockerfile { context } => docker
+            .build(context, dockerfile)
+            .map(Prepared::Image)
+            .map_err(|e| e.to_string()),
         Environment::Image(image) => {
             docker.ensure_image(image).map_err(|e| e.to_string())?;
-            Ok(image.clone())
+            Ok(Prepared::Image(image.clone()))
         }
+        Environment::Compose { dir, prebuilt } => {
+            if let Some(image) = prebuilt {
+                docker.ensure_image(image).map_err(|e| e.to_string())?;
+            }
+            Ok(Prepared::Compose {
+                dir: dir.clone(),
+                prebuilt: prebuilt.clone(),
+            })
+        }
+    }
+}
+
+/// A started environment. Dropping it removes everything it started.
+enum Running<'d> {
+    Container(Container<'d>),
+    Compose(ComposeStack<'d>),
+}
+
+impl<'d> Running<'d> {
+    /// Where answers act and graders run.
+    fn main(&self) -> &Container<'d> {
+        match self {
+            Self::Container(container) => container,
+            Self::Compose(stack) => stack.main(),
+        }
+    }
+}
+
+fn start<'d>(
+    docker: &'d Docker,
+    prepared: &Prepared,
+    workdir: Option<&str>,
+    limits: Limits,
+) -> Result<Running<'d>, String> {
+    match prepared {
+        Prepared::Image(image) => docker
+            .start(image, workdir, limits)
+            .map(Running::Container)
+            .map_err(|e| e.to_string()),
+        Prepared::Compose { dir, prebuilt } => docker
+            .compose_up(dir, prebuilt.as_deref(), workdir, limits)
+            .map(Running::Compose)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -420,7 +479,7 @@ fn image(docker: &Docker, environment: &Environment, dockerfile: &str) -> Result
 enum Grader<'t> {
     Shared,
     Separate {
-        image: String,
+        prepared: Prepared,
         workdir: Option<&'t str>,
         bundled_tests: bool,
         artifacts: Vec<Artifact>,
@@ -436,11 +495,11 @@ fn limits(resources: Resources) -> Limits {
 }
 
 fn grade_task(docker: &Docker, task: &Task, options: Options) -> Result<Vec<CheckResult>, String> {
-    let agent_image = image(docker, &task.environment, "environment/Dockerfile")?;
+    let agent = prepare(docker, &task.environment, "environment/Dockerfile")?;
     let grader = match &task.verifier {
         Verifier::Shared => Grader::Shared,
         Verifier::Separate(verifier) => Grader::Separate {
-            image: image(docker, &verifier.environment, "tests/Dockerfile")?,
+            prepared: prepare(docker, &verifier.environment, "tests/Dockerfile")?,
             workdir: verifier.workdir.as_deref(),
             bundled_tests: verifier.bundled_tests,
             artifacts: artifacts::with_convention(&verifier.artifacts),
@@ -455,14 +514,13 @@ fn grade_task(docker: &Docker, task: &Task, options: Options) -> Result<Vec<Chec
         .map(|answer| {
             let mut gradings = Vec::with_capacity(options.runs);
             for _ in 0..options.runs.max(1) {
-                let container = docker
-                    .start(
-                        &agent_image,
-                        task.workdir.as_deref(),
-                        limits(task.resources),
-                    )
-                    .map_err(|e| e.to_string())?;
-                gradings.push(grade(docker, &container, &grader, task, &answer)?);
+                let running = start(
+                    docker,
+                    &agent,
+                    task.workdir.as_deref(),
+                    limits(task.resources),
+                )?;
+                gradings.push(grade(docker, running.main(), &grader, task, &answer)?);
             }
             let runs: Vec<Graded> = gradings.iter().map(|run| run.graded.clone()).collect();
             // Report the first run that failed, so its output explains why.
@@ -585,18 +643,17 @@ fn grade(
     match grader {
         Grader::Shared => run_grader(container, task, true, answer_output, Vec::new()),
         Grader::Separate {
-            image,
+            prepared,
             workdir,
             bundled_tests,
             artifacts,
             limits,
         } => {
-            let verifier = docker
-                .start(image, *workdir, *limits)
-                .map_err(|e| e.to_string())?;
-            make_dirs(&verifier, &["/logs/verifier"])?;
-            let notes = transfer(container, &verifier, artifacts)?;
-            run_grader(&verifier, task, !bundled_tests, answer_output, notes)
+            let running = start(docker, prepared, *workdir, *limits)?;
+            let verifier = running.main();
+            make_dirs(verifier, &["/logs/verifier"])?;
+            let notes = transfer(container, verifier, artifacts)?;
+            run_grader(verifier, task, !bundled_tests, answer_output, notes)
         }
     }
 }

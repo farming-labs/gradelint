@@ -407,3 +407,15 @@ fn repeated_runs_are_reported() {
         assert_eq!(check["flaky"], false, "{check:#}");
     }
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn compose_task_reaches_its_sidecar() {
+    // The reference solution fetches a password from a second compose
+    // service, so it only passes when both services share a network.
+    let (code, text) = check("compose-sidecar");
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
+}
