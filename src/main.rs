@@ -105,6 +105,11 @@ fn print_report(report: &TaskReport) {
                     result.answer.label,
                     result.describe()
                 );
+                if !result.passed() {
+                    for note in &result.artifact_notes {
+                        println!("      artifact: {note}");
+                    }
+                }
             }
         }
         TaskStatus::Invalid(problems) => {

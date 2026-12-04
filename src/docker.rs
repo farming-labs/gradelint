@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -19,6 +19,8 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Copying an artifact in or out of a container.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Keeps a container alive between `docker exec` calls. It is removed when
 /// the check finishes, long before this runs out.
@@ -61,6 +63,24 @@ impl RunOutput {
     }
 }
 
+/// Like [`RunOutput`], with stdout kept as bytes.
+#[derive(Debug)]
+struct RawOutput {
+    status: Option<i32>,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+/// What a path is inside a container. A symlink is reported as a link,
+/// not as what it points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    File,
+    Folder,
+    Symlink,
+}
+
 /// The container CLI.
 #[derive(Debug, Clone)]
 pub struct Docker {
@@ -93,8 +113,9 @@ impl Docker {
         }
     }
 
-    /// Builds `context/Dockerfile` and returns the image ID.
-    pub fn build(&self, context: &Path) -> Result<String, Error> {
+    /// Builds `context/Dockerfile` and returns the image ID. `name` is how
+    /// error messages refer to the Dockerfile, such as `tests/Dockerfile`.
+    pub fn build(&self, context: &Path, name: &str) -> Result<String, Error> {
         let label = format!("{LABEL}=1");
         let args: [&OsStr; 5] = [
             "build".as_ref(),
@@ -106,14 +127,14 @@ impl Docker {
         let output = self.run(&args, BUILD_TIMEOUT)?;
         if output.timed_out {
             return Err(Error::new(format!(
-                "environment/Dockerfile did not build within {} minutes; check that Docker can pull its base image",
+                "{name} did not build within {} minutes; check that Docker can pull its base image",
                 BUILD_TIMEOUT.as_secs() / 60
             )));
         }
         let image = last_line(&output.stdout);
         if !output.success() || image.is_empty() {
             return Err(Error::new(format!(
-                "environment/Dockerfile failed to build: {}; fix the Dockerfile or check that Docker can pull its base image",
+                "{name} failed to build: {}; fix the Dockerfile or check that Docker can pull its base image",
                 last_line(&output.stderr)
             )));
         }
@@ -181,27 +202,61 @@ impl Docker {
         self.program.to_string_lossy().into_owned()
     }
 
-    /// Runs the CLI and kills it after `timeout`. Output is read on separate
-    /// threads so a chatty process can't fill a pipe and stall.
+    /// Runs the CLI and kills it after `timeout`.
     fn run<S: AsRef<OsStr>>(&self, args: &[S], timeout: Duration) -> Result<RunOutput, Error> {
+        let output = self.run_raw(args, timeout, None)?;
+        Ok(RunOutput {
+            status: output.status,
+            timed_out: output.timed_out,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: output.stderr,
+        })
+    }
+
+    /// Runs the CLI with `input` on stdin and kills it after `timeout`.
+    /// Input is written and output read on separate threads, so a chatty
+    /// process can't fill a pipe and stall.
+    fn run_raw<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+    ) -> Result<RawOutput, Error> {
         let mut child = Command::new(&self.program)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| self.spawn_error(&error))?;
 
+        let writer = input.map(|bytes| {
+            let stdin = child.stdin.take();
+            thread::spawn(move || {
+                if let Some(mut stdin) = stdin {
+                    // A process that exits early closes the pipe; its exit
+                    // status reports the failure.
+                    let _ = stdin.write_all(&bytes);
+                }
+            })
+        });
         let stdout = read_in_background(child.stdout.take());
         let stderr = read_in_background(child.stderr.take());
         let (status, timed_out) = wait_with_timeout(&mut child, timeout)
             .map_err(|error| Error::new(format!("could not wait for {}: {error}", self.name())))?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
 
-        Ok(RunOutput {
+        Ok(RawOutput {
             status,
             timed_out,
             stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
+            stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
         })
     }
 
@@ -267,6 +322,91 @@ impl Container<'_> {
         let output = self.exec(&["cat", path], QUICK_TIMEOUT)?;
         Ok(output.success().then_some(output.stdout))
     }
+
+    /// What `path` is, or `None` when nothing is there.
+    pub fn path_kind(&self, path: &str) -> Result<Option<PathKind>, Error> {
+        let script = r#"if [ -L "$1" ]; then echo link; elif [ -d "$1" ]; then echo folder; elif [ -e "$1" ]; then echo file; else echo none; fi"#;
+        let output = self.exec(&["sh", "-c", script, "sh", path], QUICK_TIMEOUT)?;
+        match output.stdout.trim() {
+            "link" => Ok(Some(PathKind::Symlink)),
+            "folder" => Ok(Some(PathKind::Folder)),
+            "file" => Ok(Some(PathKind::File)),
+            "none" => Ok(None),
+            _ => Err(Error::new(format!(
+                "could not inspect {path} in the container: {}",
+                last_line(&output.stderr)
+            ))),
+        }
+    }
+
+    /// A tar archive of `path` as `docker cp` writes it: every member sits
+    /// under the path's base name, and symlinks are not followed.
+    pub fn export(&self, path: &str) -> Result<Vec<u8>, Error> {
+        let source = format!("{}:{path}", self.id);
+        let output = self
+            .docker
+            .run_raw(&["cp", source.as_str(), "-"], TRANSFER_TIMEOUT, None)?;
+        if output.timed_out {
+            return Err(Error::new(format!(
+                "copying {path} out of the container took more than {} minutes",
+                TRANSFER_TIMEOUT.as_secs() / 60
+            )));
+        }
+        if output.status != Some(0) {
+            return Err(Error::new(format!(
+                "could not copy {path} out of the container: {}",
+                last_line(&output.stderr)
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    /// A tar archive of the contents of folder `dir`, made inside the
+    /// container with `tar --exclude`, which is how Harbor collects a folder
+    /// with exclusions. Members sit under `.`.
+    pub fn export_excluding(&self, dir: &str, exclude: &[String]) -> Result<Vec<u8>, Error> {
+        let mut args = vec!["exec", self.id.as_str(), "tar", "-cf", "-"];
+        let flags: Vec<String> = exclude
+            .iter()
+            .map(|pattern| format!("--exclude={pattern}"))
+            .collect();
+        args.extend(flags.iter().map(String::as_str));
+        args.extend(["-C", dir, "."]);
+        let output = self.docker.run_raw(&args, TRANSFER_TIMEOUT, None)?;
+        if output.timed_out || output.status != Some(0) {
+            return Err(Error::new(format!(
+                "could not archive {dir} with tar in the container: {}; artifacts with exclude need tar in the image",
+                if output.timed_out {
+                    "timed out"
+                } else {
+                    last_line(&output.stderr)
+                }
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Extracts a tar archive into the existing folder `dir`.
+    pub fn import(&self, archive: Vec<u8>, dir: &str) -> Result<(), Error> {
+        let target = format!("{}:{dir}", self.id);
+        let output = self.docker.run_raw(
+            &["cp", "-", target.as_str()],
+            TRANSFER_TIMEOUT,
+            Some(archive),
+        )?;
+        if output.status == Some(0) && !output.timed_out {
+            Ok(())
+        } else {
+            Err(Error::new(format!(
+                "could not copy into {dir} in the container: {}",
+                if output.timed_out {
+                    "timed out"
+                } else {
+                    last_line(&output.stderr)
+                }
+            )))
+        }
+    }
 }
 
 impl Drop for Container<'_> {
@@ -286,13 +426,13 @@ impl Drop for Container<'_> {
     }
 }
 
-fn read_in_background<R: Read + Send + 'static>(stream: Option<R>) -> thread::JoinHandle<String> {
+fn read_in_background<R: Read + Send + 'static>(stream: Option<R>) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut stream) = stream {
             let _ = stream.read_to_end(&mut bytes);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     })
 }
 

@@ -113,15 +113,106 @@ fn docker_image_replaces_the_dockerfile() {
 }
 
 #[test]
-fn separate_verification_is_unsupported_not_broken() {
+fn separate_verification_passes_layout() {
     let dir = tempfile::tempdir().unwrap();
-    write_task(dir.path(), "[verifier]\nenvironment_mode = \"separate\"\n");
+    write_task(
+        dir.path(),
+        "artifacts = [\"/app/out.txt\", { source = \"/app/build\", exclude = [\"*.o\"] }]\n\
+         [verifier]\nenvironment_mode = \"separate\"\n",
+    );
 
     let output = check(&[dir.path()]);
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("is not supported yet"), "{text}");
-    assert!(text.contains("1 of 1 task could not be checked"), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+    assert!(!text.contains("is not supported yet"), "{text}");
+}
+
+#[test]
+fn verifier_image_brings_its_own_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(
+        dir.path(),
+        "[verifier.environment]\ndocker_image = \"example/grader:1\"\n",
+    );
+    fs::remove_file(dir.path().join("tests/test.sh")).unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+    assert!(!text.contains("missing tests/test.sh"), "{text}");
+}
+
+#[test]
+fn shared_mode_conflicts_with_a_verifier_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(
+        dir.path(),
+        "[verifier]\nenvironment_mode = \"shared\"\n\
+         [verifier.environment]\ndocker_image = \"example/grader:1\"\n",
+    );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(
+        text.contains("can't be combined with [verifier.environment]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn artifacts_must_be_absolute_container_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(
+        dir.path(),
+        "artifacts = [\"out.txt\", \"/app/../etc\", \"/\", \"/app/out/.\"]\n[verifier]\nenvironment_mode = \"separate\"\n",
+    );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(
+        text.contains("artifacts entry \"out.txt\" is not an absolute path"),
+        "{text}"
+    );
+    assert!(
+        text.contains("artifacts entry \"/app/../etc\" contains \"..\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("artifacts entry \"/\" names the whole filesystem"),
+        "{text}"
+    );
+    assert!(!text.contains("/app/out/."), "{text}");
+}
+
+#[test]
+fn compose_verifiers_and_sidecar_artifacts_are_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(
+        dir.path(),
+        "artifacts = [{ source = \"/data/dump.sql\", service = \"db\" }]\n\
+         [verifier]\nenvironment_mode = \"separate\"\n",
+    );
+    fs::write(
+        dir.path().join("tests/docker-compose.yaml"),
+        "services: {}\n",
+    )
+    .unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("docker-compose verifier environments (tests/docker-compose.yaml)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("artifacts from docker-compose service \"db\""),
+        "{text}"
+    );
 }
 
 #[test]

@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::artifacts::Artifact;
+
 /// Used when `task.toml` sets no `[agent] timeout_sec`.
 pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -27,6 +29,28 @@ pub struct Task {
     pub workdir: Option<String>,
     pub agent_timeout: Duration,
     pub verifier_timeout: Duration,
+    pub verifier: Verifier,
+}
+
+/// Where `tests/test.sh` runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verifier {
+    /// In the container the agent used, after `tests/` is copied to `/tests`.
+    Shared,
+    /// In a fresh container that gets only the declared artifacts.
+    Separate(SeparateVerifier),
+}
+
+/// A verifier container of its own, as Harbor resolves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeparateVerifier {
+    pub environment: Environment,
+    /// True when the verifier image provides `/tests` itself, so `tests/`
+    /// is not copied in.
+    pub bundled_tests: bool,
+    pub workdir: Option<String>,
+    /// Declared `artifacts`, without the `/logs/artifacts` convention entry.
+    pub artifacts: Vec<Artifact>,
 }
 
 /// Where the task's container comes from.
@@ -54,8 +78,8 @@ pub enum ProblemCode {
     UnsupportedCompose,
     MissingGrader,
     MissingSolution,
-    UnsupportedVerifierMode,
     InvalidVerifierMode,
+    InvalidArtifact,
     UnsupportedSteps,
 }
 
@@ -70,8 +94,8 @@ impl ProblemCode {
             Self::UnsupportedCompose => "unsupported_compose",
             Self::MissingGrader => "missing_grader",
             Self::MissingSolution => "missing_solution",
-            Self::UnsupportedVerifierMode => "unsupported_verifier_mode",
             Self::InvalidVerifierMode => "invalid_verifier_mode",
+            Self::InvalidArtifact => "invalid_artifact",
             Self::UnsupportedSteps => "unsupported_steps",
         }
     }
@@ -79,10 +103,7 @@ impl ProblemCode {
     /// True when the task may be fine but this version of gradelint can't
     /// check it, as opposed to the task itself being broken.
     pub fn is_unsupported(self) -> bool {
-        matches!(
-            self,
-            Self::UnsupportedCompose | Self::UnsupportedVerifierMode | Self::UnsupportedSteps
-        )
+        matches!(self, Self::UnsupportedCompose | Self::UnsupportedSteps)
     }
 }
 
@@ -102,6 +123,21 @@ struct TaskToml {
     agent: TimeoutSection,
     verifier: VerifierSection,
     environment: EnvironmentSection,
+    artifacts: Vec<ArtifactEntry>,
+}
+
+/// `artifacts` holds paths, or tables with a `source` and options.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ArtifactEntry {
+    Path(String),
+    Table {
+        source: String,
+        #[serde(default)]
+        exclude: Vec<String>,
+        #[serde(default)]
+        service: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,9 +157,10 @@ struct TimeoutSection {
 struct VerifierSection {
     timeout_sec: Option<f64>,
     environment_mode: Option<String>,
+    environment: Option<EnvironmentSection>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct EnvironmentSection {
     docker_image: Option<String>,
@@ -248,7 +285,15 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
     };
 
     let tests_dir = root.join("tests");
-    if !tests_dir.join("test.sh").is_file() {
+    let separate = verifier_mode(&config.verifier, &mut problems);
+    let artifacts = artifacts(&config.artifacts, &mut problems);
+    let verifier_definition = separate
+        .then(|| separate_environment(&config, root, &mut problems))
+        .flatten();
+    let bundled_tests = verifier_definition
+        .as_ref()
+        .is_some_and(|(_, bundled)| *bundled);
+    if !bundled_tests && !tests_dir.join("test.sh").is_file() {
         problems.push(Problem::new(
             ProblemCode::MissingGrader,
             "missing tests/test.sh; Harbor runs this script to grade the task",
@@ -263,22 +308,23 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
         ));
     }
 
-    match config.verifier.environment_mode.as_deref() {
-        None | Some("shared") => {}
-        Some("separate") => problems.push(Problem::new(
-            ProblemCode::UnsupportedVerifierMode,
-            "verifier.environment_mode = \"separate\" is not supported yet; gradelint checks shared verification only",
-        )),
-        Some(other) => problems.push(Problem::new(
-            ProblemCode::InvalidVerifierMode,
-            format!(
-                "verifier.environment_mode = \"{other}\" is not a Harbor mode; use \"shared\" or \"separate\""
-            ),
-        )),
-    }
-
     let agent_timeout = timeout(config.agent.timeout_sec, DEFAULT_AGENT_TIMEOUT);
     let verifier_timeout = timeout(config.verifier.timeout_sec, DEFAULT_VERIFIER_TIMEOUT);
+
+    let verifier = match verifier_definition {
+        Some((environment, bundled_tests)) => Verifier::Separate(SeparateVerifier {
+            environment,
+            bundled_tests,
+            // Harbor gives the verifier the [verifier.environment] table
+            // when there is one, and a copy of [environment] otherwise.
+            workdir: match &config.verifier.environment {
+                Some(section) => section.workdir.clone(),
+                None => config.environment.workdir.clone(),
+            },
+            artifacts,
+        }),
+        None => Verifier::Shared,
+    };
 
     match environment {
         Some(environment) if problems.is_empty() => Ok(Task {
@@ -290,9 +336,138 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
             workdir: config.environment.workdir,
             agent_timeout,
             verifier_timeout,
+            verifier,
         }),
         _ => Err(problems),
     }
+}
+
+/// True for separate verification. `environment_mode` wins when set; a
+/// `[verifier.environment]` table implies separate, as in Harbor.
+fn verifier_mode(verifier: &VerifierSection, problems: &mut Vec<Problem>) -> bool {
+    let has_environment = verifier.environment.is_some();
+    match verifier.environment_mode.as_deref() {
+        None => has_environment,
+        Some("separate") => true,
+        Some("shared") => {
+            if has_environment {
+                problems.push(Problem::new(
+                    ProblemCode::InvalidVerifierMode,
+                    "verifier.environment_mode = \"shared\" can't be combined with [verifier.environment]; remove one of them",
+                ));
+            }
+            false
+        }
+        Some(other) => {
+            problems.push(Problem::new(
+                ProblemCode::InvalidVerifierMode,
+                format!(
+                    "verifier.environment_mode = \"{other}\" is not a Harbor mode; use \"shared\" or \"separate\""
+                ),
+            ));
+            false
+        }
+    }
+}
+
+/// The separate verifier's image, in Harbor's order: `[verifier.environment]
+/// docker_image`, then `tests/Dockerfile` (both bring their own `/tests`),
+/// then the agent's image or Dockerfile with `tests/` copied in. The flag is
+/// true when the image brings its own tests.
+fn separate_environment(
+    config: &TaskToml,
+    root: &Path,
+    problems: &mut Vec<Problem>,
+) -> Option<(Environment, bool)> {
+    let tests_dir = root.join("tests");
+    if let Some(image) = config
+        .verifier
+        .environment
+        .as_ref()
+        .and_then(|section| section.docker_image.clone())
+    {
+        return Some((Environment::Image(image), true));
+    }
+    if tests_dir.join("Dockerfile").is_file() {
+        return Some((Environment::Dockerfile { context: tests_dir }, true));
+    }
+    if tests_dir.join("docker-compose.yaml").is_file() {
+        problems.push(Problem::new(
+            ProblemCode::UnsupportedCompose,
+            "docker-compose verifier environments (tests/docker-compose.yaml) are not supported yet; use tests/Dockerfile or [verifier.environment] docker_image",
+        ));
+        return None;
+    }
+    if let Some(image) = config.environment.docker_image.clone() {
+        return Some((Environment::Image(image), false));
+    }
+    let environment_dir = root.join("environment");
+    // A missing or compose agent environment is already reported.
+    environment_dir.join("Dockerfile").is_file().then_some((
+        Environment::Dockerfile {
+            context: environment_dir,
+        },
+        false,
+    ))
+}
+
+/// Validates `artifacts` the way Harbor does: absolute container paths with
+/// no `..`, collected from the agent's own container.
+fn artifacts(entries: &[ArtifactEntry], problems: &mut Vec<Problem>) -> Vec<Artifact> {
+    let mut artifacts = Vec::new();
+    for entry in entries {
+        let (source, exclude, service) = match entry {
+            ArtifactEntry::Path(source) => (source.clone(), Vec::new(), None),
+            ArtifactEntry::Table {
+                source,
+                exclude,
+                service,
+            } => (source.clone(), exclude.clone(), service.clone()),
+        };
+        if !source.starts_with('/') {
+            problems.push(Problem::new(
+                ProblemCode::InvalidArtifact,
+                format!(
+                    "artifacts entry {source:?} is not an absolute path; name the file or folder by its full path in the container"
+                ),
+            ));
+            continue;
+        }
+        if source.split('/').any(|part| part == "..") {
+            problems.push(Problem::new(
+                ProblemCode::InvalidArtifact,
+                format!("artifacts entry {source:?} contains \"..\"; Harbor rejects it"),
+            ));
+            continue;
+        }
+        // Harbor reads sources as paths, so "/app/out/." and "/app//out" both
+        // name /app/out.
+        let parts: Vec<&str> = source
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.is_empty() {
+            problems.push(Problem::new(
+                ProblemCode::InvalidArtifact,
+                format!(
+                    "artifacts entry {source:?} names the whole filesystem; list the files or folders the grader reads"
+                ),
+            ));
+            continue;
+        }
+        let source = format!("/{}", parts.join("/"));
+        if let Some(service) = service.filter(|service| service != "main") {
+            problems.push(Problem::new(
+                ProblemCode::UnsupportedCompose,
+                format!(
+                    "artifacts from docker-compose service {service:?} are not supported yet; gradelint collects from the agent's container only"
+                ),
+            ));
+            continue;
+        }
+        artifacts.push(Artifact { source, exclude });
+    }
+    artifacts
 }
 
 fn timeout(seconds: Option<f64>, default: Duration) -> Duration {

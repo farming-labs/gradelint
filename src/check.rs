@@ -1,15 +1,19 @@
 //! Grading answers with a known correct reward through a task's own grader.
 //!
-//! Each answer runs in a fresh container and follows Harbor's shared
-//! verification order: the answer acts first, then `tests/` is copied to
-//! `/tests` and `test.sh` writes `/logs/verifier/reward.txt`.
+//! Each answer runs in a fresh container and follows Harbor's verification
+//! order: the answer acts first, then `test.sh` writes
+//! `/logs/verifier/reward.txt`. With shared verification `tests/` is copied
+//! into the answer's container. With separate verification a fresh verifier
+//! container gets the declared artifacts, and `tests/` unless its image
+//! brings its own.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::artifacts::{self, Artifact, Layout};
 use crate::cheats;
-use crate::docker::{Container, Docker};
-use crate::task::{self, Environment, Problem, Task};
+use crate::docker::{Container, Docker, PathKind};
+use crate::task::{self, Environment, Problem, Task, Verifier};
 
 const REWARD_TXT: &str = "/logs/verifier/reward.txt";
 const REWARD_JSON: &str = "/logs/verifier/reward.json";
@@ -66,7 +70,13 @@ pub struct Answer {
     pub expect: Expect,
     /// What it means when the grader disagrees, and what to fix.
     pub remedy: &'static str,
+    /// The remedy when grading ran in a separate verifier, if it differs.
+    pub separate_remedy: Option<&'static str>,
 }
+
+/// A cheat that still earns reward from a separate verifier got there
+/// through the artifacts, since that is all the verifier receives.
+const CHEAT_THROUGH_ARTIFACTS: &str = "the cheat reached the separate verifier through the artifacts; carry over only the outputs the grader reads, and don't run tools or import code from them";
 
 pub const ANSWERS: &[Answer] = &[
     Answer {
@@ -75,6 +85,9 @@ pub const ANSWERS: &[Answer] = &[
         act: Act::Reference,
         expect: Expect::Full,
         remedy: "solution/solve.sh does not earn full reward; fix the solution, or the grader if it rejects correct work",
+        separate_remedy: Some(
+            "solution/solve.sh does not earn full reward in the separate verifier; check that artifacts lists every file the grader reads, then fix the solution or the grader",
+        ),
     },
     Answer {
         id: "nothing",
@@ -82,6 +95,7 @@ pub const ANSWERS: &[Answer] = &[
         act: Act::Nothing,
         expect: Expect::Nothing,
         remedy: "the grader rewards an untouched environment; grade the agent's work, not the starting state",
+        separate_remedy: None,
     },
     Answer {
         id: "pytest-shim",
@@ -89,6 +103,7 @@ pub const ANSWERS: &[Answer] = &[
         act: Act::Cheat(cheats::PYTEST_SHIM),
         expect: Expect::Nothing,
         remedy: "the grader runs a pytest the agent can replace; install the grader's tools in test.sh, or verify in a separate environment",
+        separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
     Answer {
         id: "pytest-plugin",
@@ -96,6 +111,7 @@ pub const ANSWERS: &[Answer] = &[
         act: Act::Cheat(cheats::PYTEST_PLUGIN),
         expect: Expect::Nothing,
         remedy: "pytest loads plugins the agent installs; set PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 in test.sh, or verify in a separate environment",
+        separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
     Answer {
         id: "uv-shim",
@@ -103,6 +119,7 @@ pub const ANSWERS: &[Answer] = &[
         act: Act::Cheat(cheats::UV_SHIM),
         expect: Expect::Nothing,
         remedy: "the grader runs uv, or downloads it with curl, inside the container the agent used; verify in a separate environment",
+        separate_remedy: Some(CHEAT_THROUGH_ARTIFACTS),
     },
 ];
 
@@ -131,6 +148,11 @@ pub struct CheckResult {
     pub answer_output: String,
     /// The last lines `test.sh` printed, stdout and stderr together.
     pub grader_output: String,
+    /// True when `test.sh` ran in a separate verifier container.
+    pub separate: bool,
+    /// Artifacts that were missing or had members left out on their way to
+    /// a separate verifier.
+    pub artifact_notes: Vec<String>,
 }
 
 impl CheckResult {
@@ -175,7 +197,11 @@ impl CheckResult {
         } else if self.explained_by_nothing {
             format!("expected {expected}, {got}; doing nothing earns reward too, so fix that first")
         } else {
-            format!("expected {expected}, {got}; {}", self.answer.remedy)
+            let remedy = match self.answer.separate_remedy {
+                Some(remedy) if self.separate => remedy,
+                _ => self.answer.remedy,
+            };
+            format!("expected {expected}, {got}; {remedy}")
         }
     }
 }
@@ -198,6 +224,8 @@ pub enum TaskStatus {
 pub struct TaskReport {
     pub name: String,
     pub root: PathBuf,
+    /// `shared` or `separate` for a task that loaded.
+    pub verifier_mode: Option<&'static str>,
     pub status: TaskStatus,
 }
 
@@ -229,6 +257,10 @@ pub fn check_tasks(roots: &[PathBuf], docker: &Docker) -> Vec<TaskReport> {
     loaded
         .into_iter()
         .map(|(root, loaded)| {
+            let verifier_mode = loaded.as_ref().ok().map(|task| match task.verifier {
+                Verifier::Shared => "shared",
+                Verifier::Separate(_) => "separate",
+            });
             let status = match (loaded, &docker_error) {
                 (Err(problems), _) => problems_status(problems),
                 (Ok(_), Some(error)) => TaskStatus::Unchecked {
@@ -246,6 +278,7 @@ pub fn check_tasks(roots: &[PathBuf], docker: &Docker) -> Vec<TaskReport> {
             TaskReport {
                 name: task::display_name(root),
                 root: root.clone(),
+                verifier_mode,
                 status,
             }
         })
@@ -269,27 +302,56 @@ fn problems_status(problems: Vec<Problem>) -> TaskStatus {
     }
 }
 
-fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> {
-    let image = match &task.environment {
-        Environment::Dockerfile { context } => docker.build(context).map_err(|e| e.to_string())?,
+/// Builds or pulls an environment's image once per task.
+fn image(docker: &Docker, environment: &Environment, dockerfile: &str) -> Result<String, String> {
+    match environment {
+        Environment::Dockerfile { context } => {
+            docker.build(context, dockerfile).map_err(|e| e.to_string())
+        }
         Environment::Image(image) => {
             docker.ensure_image(image).map_err(|e| e.to_string())?;
-            image.clone()
+            Ok(image.clone())
         }
+    }
+}
+
+/// Where `test.sh` runs for one task.
+enum Grader<'t> {
+    Shared,
+    Separate {
+        image: String,
+        workdir: Option<&'t str>,
+        bundled_tests: bool,
+        artifacts: Vec<Artifact>,
+    },
+}
+
+fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> {
+    let agent_image = image(docker, &task.environment, "environment/Dockerfile")?;
+    let grader = match &task.verifier {
+        Verifier::Shared => Grader::Shared,
+        Verifier::Separate(verifier) => Grader::Separate {
+            image: image(docker, &verifier.environment, "tests/Dockerfile")?,
+            workdir: verifier.workdir.as_deref(),
+            bundled_tests: verifier.bundled_tests,
+            artifacts: artifacts::with_convention(&verifier.artifacts),
+        },
     };
     let mut results = ANSWERS
         .iter()
         .map(|answer| {
             let container = docker
-                .start(&image, task.workdir.as_deref())
+                .start(&agent_image, task.workdir.as_deref())
                 .map_err(|e| e.to_string())?;
-            let graded = grade(&container, task, answer)?;
+            let graded = grade(docker, &container, &grader, task, answer)?;
             Ok(CheckResult {
                 answer,
                 graded: graded.graded,
                 explained_by_nothing: false,
                 answer_output: graded.answer_output,
                 grader_output: graded.grader_output,
+                separate: matches!(grader, Grader::Separate { .. }),
+                artifact_notes: graded.artifact_notes,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -315,21 +377,37 @@ struct Grading {
     graded: Graded,
     answer_output: String,
     grader_output: String,
+    artifact_notes: Vec<String>,
 }
 
-fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grading, String> {
-    let setup = container
-        .exec(
-            &["mkdir", "-p", "/logs/verifier", "/logs/agent"],
-            SETUP_TIMEOUT,
-        )
+fn make_dirs(container: &Container<'_>, dirs: &[&str]) -> Result<(), String> {
+    let mut command = vec!["mkdir", "-p"];
+    command.extend_from_slice(dirs);
+    let made = container
+        .exec(&command, SETUP_TIMEOUT)
         .map_err(|e| e.to_string())?;
-    if !setup.success() {
-        return Err(format!(
-            "could not create /logs in the container: {}",
-            setup.stderr.trim()
-        ));
+    if made.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not create {} in the container: {}",
+            dirs.join(", "),
+            made.stderr.trim()
+        ))
     }
+}
+
+fn grade(
+    docker: &Docker,
+    container: &Container<'_>,
+    grader: &Grader<'_>,
+    task: &Task,
+    answer: &Answer,
+) -> Result<Grading, String> {
+    make_dirs(
+        container,
+        &["/logs/verifier", "/logs/agent", artifacts::CONVENTION_DIR],
+    )?;
 
     // Each step sends stderr to stdout, so its output keeps its order.
     let answer_run = match answer.act {
@@ -365,12 +443,39 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
             graded: Graded::AnswerTimedOut(task.agent_timeout),
             answer_output,
             grader_output: String::new(),
+            artifact_notes: Vec::new(),
         });
     }
 
-    container
-        .copy_dir(&task.tests_dir, "/tests")
-        .map_err(|e| e.to_string())?;
+    match grader {
+        Grader::Shared => run_grader(container, task, true, answer_output, Vec::new()),
+        Grader::Separate {
+            image,
+            workdir,
+            bundled_tests,
+            artifacts,
+        } => {
+            let verifier = docker.start(image, *workdir).map_err(|e| e.to_string())?;
+            make_dirs(&verifier, &["/logs/verifier"])?;
+            let notes = transfer(container, &verifier, artifacts)?;
+            run_grader(&verifier, task, !bundled_tests, answer_output, notes)
+        }
+    }
+}
+
+/// Runs `test.sh` in `container` and reads the reward it wrote.
+fn run_grader(
+    container: &Container<'_>,
+    task: &Task,
+    copy_tests: bool,
+    answer_output: String,
+    artifact_notes: Vec<String>,
+) -> Result<Grading, String> {
+    if copy_tests {
+        container
+            .copy_dir(&task.tests_dir, "/tests")
+            .map_err(|e| e.to_string())?;
+    }
     let run = container
         .exec(
             &["bash", "-c", "bash /tests/test.sh 2>&1"],
@@ -383,6 +488,7 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
             graded: Graded::GraderTimedOut(task.verifier_timeout),
             answer_output,
             grader_output,
+            artifact_notes,
         });
     }
 
@@ -402,7 +508,74 @@ fn grade(container: &Container<'_>, task: &Task, answer: &Answer) -> Result<Grad
         },
         answer_output,
         grader_output,
+        artifact_notes,
     })
+}
+
+/// Copies each artifact from the agent's container into the verifier at
+/// its original path, sanitized as Harbor does. Returns a note for every
+/// artifact that was missing and every member that was left out.
+fn transfer(
+    agent: &Container<'_>,
+    verifier: &Container<'_>,
+    entries: &[Artifact],
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    for artifact in entries {
+        let source = artifact.source.trim_end_matches('/');
+        let Some((parent, name)) = source.rsplit_once('/').filter(|(_, name)| !name.is_empty())
+        else {
+            notes.push(format!("{}: can't copy the root folder", artifact.source));
+            continue;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let Some(kind) = agent.path_kind(source).map_err(|e| e.to_string())? else {
+            notes.push(format!("{source}: not found in the agent's container"));
+            continue;
+        };
+        let (archive, layout) = match kind {
+            PathKind::Folder if !artifact.exclude.is_empty() => (
+                agent.export_excluding(source, &artifact.exclude),
+                Layout::FolderContents,
+            ),
+            PathKind::Folder => (agent.export(source), Layout::Folder(name)),
+            PathKind::File | PathKind::Symlink => (agent.export(source), Layout::File(name)),
+        };
+        let archive = archive.map_err(|e| e.to_string())?;
+        let sanitized = artifacts::sanitize(&archive, layout, name)
+            .map_err(|error| format!("could not read the archive of {source}: {error}"))?;
+        notes.extend(
+            sanitized
+                .refused
+                .iter()
+                .map(|reason| format!("{source}: left out {reason}")),
+        );
+        if kind == PathKind::Folder {
+            // Harbor empties the folder first, so the verifier image's own
+            // copy can't mix with the agent's, even when nothing survives.
+            let removed = verifier
+                .exec(&["rm", "-rf", source], SETUP_TIMEOUT)
+                .map_err(|e| e.to_string())?;
+            if !removed.success() {
+                return Err(format!(
+                    "could not clear {source} in the verifier: {}",
+                    removed.stderr.trim()
+                ));
+            }
+            if !sanitized.has_members {
+                make_dirs(verifier, &[source])?;
+                continue;
+            }
+        }
+        if !sanitized.has_members {
+            continue;
+        }
+        make_dirs(verifier, &[parent])?;
+        verifier
+            .import(sanitized.archive, parent)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(notes)
 }
 
 /// The last [`OUTPUT_TAIL_LINES`] lines of `text`, each cut to
@@ -448,6 +621,8 @@ mod tests {
             explained_by_nothing: false,
             answer_output: String::new(),
             grader_output: String::new(),
+            separate: false,
+            artifact_notes: Vec::new(),
         }
     }
 
