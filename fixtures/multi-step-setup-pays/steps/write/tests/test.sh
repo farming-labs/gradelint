@@ -1,0 +1,7 @@
+#!/bin/bash
+mkdir -p /logs/verifier
+if python3 -I /tests/lines.py hello; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo 0 > /logs/verifier/reward.txt
+fi

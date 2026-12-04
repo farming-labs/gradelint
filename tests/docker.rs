@@ -434,3 +434,47 @@ fn compose_task_accepts_a_relative_path() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn multi_step_task_is_graded_step_by_step() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/multi-step");
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .arg("check")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .expect("gradelint binary runs");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let checks = report["tasks"][0]["checks"].as_array().unwrap();
+    // The reference passes both steps; setup.sh and the shared helper ran.
+    assert_eq!(
+        checks[0]["steps"],
+        serde_json::json!([
+            { "name": "write", "outcome": "reward", "reward": 1.0 },
+            { "name": "append", "outcome": "reward", "reward": 1.0 }
+        ])
+    );
+    // Doing nothing fails step one, and min_reward stops the task there.
+    assert_eq!(
+        checks[1]["steps"],
+        serde_json::json!([{ "name": "write", "outcome": "reward", "reward": 0.0 }])
+    );
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn step_grader_that_pays_setup_work_is_caught() {
+    let (code, text) = check("multi-step-setup-pays");
+    assert_eq!(code, Some(3), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "do nothing",
+            "expected 0, got 0.5; the grader rewards an untouched environment",
+        ),
+    );
+}

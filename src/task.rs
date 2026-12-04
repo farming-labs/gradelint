@@ -34,6 +34,47 @@ pub struct Task {
     pub wrong_answers: Vec<WrongAnswer>,
     /// `[environment] cpus` and `memory_mb`, applied to the agent's container.
     pub resources: Resources,
+    /// `[[steps]]` in order. Empty for a single-step task.
+    pub steps: Vec<Step>,
+    /// How a multi-step task's step rewards become its reward.
+    pub reward_strategy: RewardStrategy,
+}
+
+/// One `[[steps]]` entry and its `steps/<name>/` folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub name: String,
+    /// `steps/<name>/solution/`, which holds `solve.sh`.
+    pub solution_dir: PathBuf,
+    /// `steps/<name>/tests/`, laid over the task's `tests/` when present.
+    pub tests_dir: Option<PathBuf>,
+    /// `steps/<name>/workdir/`, copied into the working folder before the
+    /// step; its `setup.sh` then runs.
+    pub workdir_dir: Option<PathBuf>,
+    pub agent_timeout: Duration,
+    pub verifier_timeout: Duration,
+    pub min_reward: Option<MinReward>,
+    /// Extra artifacts for a separate verifier, after the task's own.
+    pub artifacts: Vec<Artifact>,
+}
+
+/// A step's `min_reward`: later steps run only when it is met.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MinReward {
+    /// Compared with the `reward` key.
+    Value(f64),
+    /// Every named reward must meet its threshold.
+    Keys(Vec<(String, f64)>),
+}
+
+/// `multi_step_reward_strategy`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RewardStrategy {
+    /// The mean over the steps that were graded.
+    #[default]
+    Mean,
+    /// The last graded step's reward.
+    Final,
 }
 
 /// CPU and memory limits from an environment table. `None` means no limit.
@@ -129,6 +170,7 @@ pub enum ProblemCode {
     InvalidVerifierMode,
     InvalidArtifact,
     InvalidWrongAnswer,
+    InvalidSteps,
     UnsupportedSteps,
 }
 
@@ -146,6 +188,7 @@ impl ProblemCode {
             Self::InvalidVerifierMode => "invalid_verifier_mode",
             Self::InvalidArtifact => "invalid_artifact",
             Self::InvalidWrongAnswer => "invalid_wrong_answer",
+            Self::InvalidSteps => "invalid_steps",
             Self::UnsupportedSteps => "unsupported_steps",
         }
     }
@@ -173,6 +216,18 @@ struct TaskToml {
     agent: TimeoutSection,
     verifier: VerifierSection,
     environment: EnvironmentSection,
+    artifacts: Vec<ArtifactEntry>,
+    multi_step_reward_strategy: Option<String>,
+    steps: Vec<StepSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StepSection {
+    name: String,
+    agent: TimeoutSection,
+    verifier: VerifierSection,
+    min_reward: Option<toml::Value>,
     artifacts: Vec<ArtifactEntry>,
 }
 
@@ -307,23 +362,7 @@ pub fn display_name(root: &Path) -> String {
 
 /// Reads a task folder and reports every problem at once.
 pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
-    // Multi-step tasks keep their instruction, solution, and tests under
-    // steps/<name>/, so the single-step checks below would misreport them.
-    if root.join("steps").is_dir() {
-        return Err(vec![Problem::new(
-            ProblemCode::UnsupportedSteps,
-            "multi-step tasks (steps/) are not supported yet; gradelint checks single-step tasks only",
-        )]);
-    }
-
     let mut problems = Vec::new();
-
-    if !root.join("instruction.md").is_file() {
-        problems.push(Problem::new(
-            ProblemCode::MissingInstruction,
-            "missing instruction.md; Harbor sends this file to the agent as its prompt",
-        ));
-    }
 
     let config = match fs::read_to_string(root.join("task.toml")) {
         Ok(text) => match toml::from_str::<TaskToml>(&text) {
@@ -348,6 +387,16 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
         }
     };
 
+    // Multi-step tasks keep each instruction, solution, and test under
+    // steps/<name>/, and may share helpers in tests/.
+    let multi_step = root.join("steps").is_dir() || !config.steps.is_empty();
+    if !multi_step && !root.join("instruction.md").is_file() {
+        problems.push(Problem::new(
+            ProblemCode::MissingInstruction,
+            "missing instruction.md; Harbor sends this file to the agent as its prompt",
+        ));
+    }
+
     let environment_dir = root.join("environment");
     let environment = environment_in(&environment_dir, config.environment.docker_image.clone());
     if environment.is_none() {
@@ -370,24 +419,50 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
     let bundled_tests = verifier_definition
         .as_ref()
         .is_some_and(|(_, bundled)| *bundled);
-    if !bundled_tests && !tests_dir.join("test.sh").is_file() {
-        problems.push(Problem::new(
-            ProblemCode::MissingGrader,
-            "missing tests/test.sh; Harbor runs this script to grade the task",
-        ));
-    }
-
     let solution_dir = root.join("solution");
-    if !solution_dir.join("solve.sh").is_file() {
-        problems.push(Problem::new(
-            ProblemCode::MissingSolution,
-            "missing solution/solve.sh; add a reference solution so gradelint can prove the task is solvable",
-        ));
+    if !multi_step {
+        if !bundled_tests && !tests_dir.join("test.sh").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::MissingGrader,
+                "missing tests/test.sh; Harbor runs this script to grade the task",
+            ));
+        }
+        if !solution_dir.join("solve.sh").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::MissingSolution,
+                "missing solution/solve.sh; add a reference solution so gradelint can prove the task is solvable",
+            ));
+        }
     }
 
     let wrong_answers = wrong_answers(root, &mut problems);
     let agent_timeout = timeout(config.agent.timeout_sec, DEFAULT_AGENT_TIMEOUT);
     let verifier_timeout = timeout(config.verifier.timeout_sec, DEFAULT_VERIFIER_TIMEOUT);
+    let steps = if multi_step {
+        steps(
+            root,
+            &config,
+            separate,
+            bundled_tests,
+            (agent_timeout, verifier_timeout),
+            &mut problems,
+        )
+    } else {
+        Vec::new()
+    };
+    let reward_strategy = match config.multi_step_reward_strategy.as_deref() {
+        None | Some("mean") => RewardStrategy::Mean,
+        Some("final") => RewardStrategy::Final,
+        Some(other) => {
+            problems.push(Problem::new(
+                ProblemCode::InvalidSteps,
+                format!(
+                    "multi_step_reward_strategy = \"{other}\" is not a Harbor strategy; use \"mean\" or \"final\""
+                ),
+            ));
+            RewardStrategy::Mean
+        }
+    };
 
     let resources = config.environment.resources("[environment]", &mut problems);
     let verifier = match verifier_definition {
@@ -422,9 +497,152 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
             verifier,
             wrong_answers,
             resources,
+            steps,
+            reward_strategy,
         }),
         _ => Err(problems),
     }
+}
+
+/// Reads `[[steps]]` and checks each `steps/<name>/` folder: an
+/// instruction, a reference solution, and a grader in the step's tests or
+/// the task's shared tests, unless the verifier image brings its own.
+fn steps(
+    root: &Path,
+    config: &TaskToml,
+    separate: bool,
+    bundled_tests: bool,
+    (agent_timeout, verifier_timeout): (Duration, Duration),
+    problems: &mut Vec<Problem>,
+) -> Vec<Step> {
+    if config.steps.is_empty() {
+        problems.push(Problem::new(
+            ProblemCode::InvalidSteps,
+            "steps/ exists, but task.toml declares no [[steps]]; Harbor runs the steps it declares, in order",
+        ));
+        return Vec::new();
+    }
+    let shared_grader = root.join("tests/test.sh").is_file();
+    let mut steps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for section in &config.steps {
+        let name = section.name.as_str();
+        if !seen.insert(name) {
+            problems.push(Problem::new(
+                ProblemCode::InvalidSteps,
+                format!("[[steps]] name {name:?} appears twice; each step runs once, from its own folder"),
+            ));
+            continue;
+        }
+        let dir = root.join("steps").join(name);
+        // "." and ".." would name steps/ or the task itself.
+        let valid_name = !matches!(name, "" | "." | "..")
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !valid_name || !dir.is_dir() {
+            problems.push(Problem::new(
+                ProblemCode::InvalidSteps,
+                format!("[[steps]] name {name:?} has no steps/{name}/ folder; each step needs one"),
+            ));
+            continue;
+        }
+        // A step may restate the task's mode; only a different mode or its
+        // own verifier environment needs per-step support.
+        let step_separate = match section.verifier.environment_mode.as_deref() {
+            Some("separate") => true,
+            Some("shared") => false,
+            Some(other) => {
+                problems.push(Problem::new(
+                    ProblemCode::InvalidVerifierMode,
+                    format!(
+                        "step {name}: environment_mode = \"{other}\" is not a Harbor mode; use \"shared\" or \"separate\""
+                    ),
+                ));
+                separate
+            }
+            None => separate || section.verifier.environment.is_some(),
+        };
+        if section.verifier.environment.is_some() || step_separate != separate {
+            problems.push(Problem::new(
+                ProblemCode::UnsupportedSteps,
+                format!(
+                    "step {name}: a per-step verifier environment or a mode other than the task's is not supported yet"
+                ),
+            ));
+        }
+        if !dir.join("instruction.md").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::MissingInstruction,
+                format!("missing steps/{name}/instruction.md; Harbor sends it to the agent for this step"),
+            ));
+        }
+        let solution_dir = dir.join("solution");
+        if !solution_dir.join("solve.sh").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::MissingSolution,
+                format!(
+                    "missing steps/{name}/solution/solve.sh; add a reference solution so gradelint can prove the step is solvable"
+                ),
+            ));
+        }
+        let tests_dir = dir.join("tests");
+        if !bundled_tests && !shared_grader && !tests_dir.join("test.sh").is_file() {
+            problems.push(Problem::new(
+                ProblemCode::MissingGrader,
+                format!(
+                    "missing steps/{name}/tests/test.sh, and tests/test.sh doesn't stand in for it; Harbor runs this script to grade the step"
+                ),
+            ));
+        }
+        let min_reward = match &section.min_reward {
+            None => None,
+            Some(toml::Value::Integer(value)) => Some(MinReward::Value(*value as f64)),
+            Some(toml::Value::Float(value)) => Some(MinReward::Value(*value)),
+            Some(toml::Value::Table(table)) => {
+                let keys: Option<Vec<(String, f64)>> = table
+                    .iter()
+                    .map(|(key, value)| match value {
+                        toml::Value::Integer(value) => Some((key.clone(), *value as f64)),
+                        toml::Value::Float(value) => Some((key.clone(), *value)),
+                        _ => None,
+                    })
+                    .collect();
+                if keys.is_none() {
+                    problems.push(Problem::new(
+                        ProblemCode::InvalidSteps,
+                        format!("step {name}: min_reward thresholds must be numbers"),
+                    ));
+                }
+                keys.map(MinReward::Keys)
+            }
+            Some(_) => {
+                problems.push(Problem::new(
+                    ProblemCode::InvalidSteps,
+                    format!("step {name}: min_reward must be a number or a table of numbers"),
+                ));
+                None
+            }
+        };
+        steps.push(Step {
+            name: name.to_string(),
+            solution_dir,
+            tests_dir: tests_dir.is_dir().then_some(tests_dir),
+            workdir_dir: Some(dir.join("workdir")).filter(|workdir| workdir.is_dir()),
+            agent_timeout: section.agent.timeout_sec.map_or(agent_timeout, |seconds| {
+                timeout(Some(seconds), agent_timeout)
+            }),
+            verifier_timeout: section
+                .verifier
+                .timeout_sec
+                .map_or(verifier_timeout, |seconds| {
+                    timeout(Some(seconds), verifier_timeout)
+                }),
+            min_reward,
+            artifacts: artifacts(&section.artifacts, problems),
+        });
+    }
+    steps
 }
 
 /// Every `wrong/<name>/` folder, sorted by name. Each needs a `solve.sh`,

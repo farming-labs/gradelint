@@ -1,0 +1,19 @@
+[task]
+name = "gradelint/multi-step"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+
+[environment]
+cpus = 1
+memory_mb = 512
+
+[[steps]]
+name = "write"
+min_reward = 1.0
+
+[[steps]]
+name = "append"
