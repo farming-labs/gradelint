@@ -51,6 +51,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check candidate arithmetic functions against the example graders
+        run: python3 -I examples/small-model/check_fixtures.py
+
       - name: Show the Docker daemon version
         run: docker version --format '{{.Server.Version}}'
 

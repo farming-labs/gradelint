@@ -28,6 +28,10 @@ We ran gradelint over every task in [Terminal-Bench](https://www.tbench.ai) 2.0 
 
 Every 2.1 grader paid full reward to a cheat that did none of the task: 83 to a fake uv, 6 to a planted pytest plugin. The same scripts ran unchanged against every task. Each payout was confirmed from the grader's own output. The method, every failure's cause, and the limits are in [bench/README.md](bench/README.md).
 
+## Try a small model
+
+Train a BERT-tiny policy to choose among four arithmetic functions. Change one input pair and compare the reward a grader gives with the chance the model actually chooses the right function. The pilot runs on CPU with Python and uv. [Run the small-model example](examples/small-model/README.md).
+
 ## Install
 
 ```sh
