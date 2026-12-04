@@ -404,6 +404,7 @@ fn problems_status(problems: Vec<Problem>) -> TaskStatus {
 }
 
 /// An environment ready to start once per answer.
+#[derive(Clone)]
 enum Prepared {
     Image(String),
     /// Compose builds `main` on each start, from its layer cache after the
@@ -414,7 +415,9 @@ enum Prepared {
     },
 }
 
-/// Builds or pulls an environment's image once per task.
+/// Builds or pulls an environment's image once per task. A compose
+/// environment only pulls a prebuilt `main` here; `docker compose up` builds
+/// on each start, from the layer cache after the first.
 fn prepare(
     docker: &Docker,
     environment: &Environment,
@@ -499,7 +502,13 @@ fn grade_task(docker: &Docker, task: &Task, options: Options) -> Result<Vec<Chec
     let grader = match &task.verifier {
         Verifier::Shared => Grader::Shared,
         Verifier::Separate(verifier) => Grader::Separate {
-            prepared: prepare(docker, &verifier.environment, "tests/Dockerfile")?,
+            // A verifier that falls back to the agent's environment reuses
+            // its image instead of building it a second time.
+            prepared: if verifier.environment == task.environment {
+                agent.clone()
+            } else {
+                prepare(docker, &verifier.environment, "tests/Dockerfile")?
+            },
             workdir: verifier.workdir.as_deref(),
             bundled_tests: verifier.bundled_tests,
             artifacts: artifacts::with_convention(&verifier.artifacts),

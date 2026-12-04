@@ -136,6 +136,12 @@ impl Docker {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        // Compose resolves relative paths against the project directory, so a
+        // relative task path would point the build context at the wrong
+        // folder.
+        let dir = &dir
+            .canonicalize()
+            .map_err(|error| Error::new(format!("could not resolve {}: {error}", dir.display())))?;
         let quote = |text: &str| serde_json::to_string(text).unwrap_or_default();
         let dir_text = dir.to_string_lossy();
         let keepalive = r#"command: ["sh", "-c", "sleep infinity"]"#;

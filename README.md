@@ -264,7 +264,7 @@ Containers get the task's `[environment] cpus` and `memory_mb` as `docker run --
 
 `--runs N` grades every answer N times, each in fresh containers. A check passes only when every run does, and a check whose verdict changes between runs is marked flaky.
 
-gradelint labels the images it builds with `gradelint`. Remove them with `docker image prune --all --filter label=gradelint`.
+gradelint labels the images it builds with `gradelint`. Remove them with `docker image prune --all --filter label=gradelint`. Compose projects are named `gradelint-<pid>-<n>` and removed after each answer. If a run is interrupted, list leftovers with `docker compose ls --all --filter name=gradelint-` and remove each with `docker compose -p <name> down --volumes`.
 
 ## Supported tasks
 
