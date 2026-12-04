@@ -3,7 +3,7 @@
 **Test that RL task graders can't be fooled.**
 
 > [!WARNING]
-> Early exploration. This version grades the reference solution, an answer that does nothing, and three cheats: a fake pytest, a pytest plugin, and a fake uv. The CLI, report format, and checks may change before `1.0`.
+> Early exploration. This version grades the reference solution, an answer that does nothing, three cheats (a fake pytest, a pytest plugin, and a fake uv), and any wrong answers the task ships in `wrong/`. The CLI, report format, and checks may change before `1.0`.
 
 An RL task is a folder: an instruction, a container, a reference solution, and a grader script that writes a reward. During training, the model does more of whatever earns reward. If the grader can be fooled, the model learns to fool it.
 
@@ -233,7 +233,7 @@ $ gradelint check ./tasks/broken-task --json
 Each answer gets a fresh container and follows Harbor's verification order:
 
 1. Start a container from `environment/Dockerfile`, or from `[environment] docker_image`, which is pulled first when it isn't local. Builds and pulls each get 30 minutes.
-2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
+2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`, and so does each `wrong/<name>/` answer with its own folder. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
 3. Run the grader:
    - **Shared verification** (the default): copy `tests/` to `/tests` in the same container and run `test.sh`.
    - **Separate verification** (`[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table): start a fresh verifier container and copy in `/logs/artifacts/` and every path in `artifacts`, each at its original path. Then copy `tests/` to `/tests`, unless the verifier image brings its own, and run `test.sh` there.

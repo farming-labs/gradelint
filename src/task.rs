@@ -360,8 +360,21 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
 /// Every `wrong/<name>/` folder, sorted by name. Each needs a `solve.sh`,
 /// and a name that reads cleanly in reports.
 fn wrong_answers(root: &Path, problems: &mut Vec<Problem>) -> Vec<WrongAnswer> {
-    let Ok(entries) = fs::read_dir(root.join("wrong")) else {
+    let wrong = root.join("wrong");
+    if !wrong.exists() {
         return Vec::new();
+    }
+    let entries = match fs::read_dir(&wrong) {
+        Ok(entries) => entries,
+        Err(error) => {
+            problems.push(Problem::new(
+                ProblemCode::InvalidWrongAnswer,
+                format!(
+                    "could not read wrong/: {error}; make it a readable folder of wrong answers"
+                ),
+            ));
+            return Vec::new();
+        }
     };
     let mut answers: Vec<WrongAnswer> = entries
         .filter_map(Result::ok)

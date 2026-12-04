@@ -352,3 +352,15 @@ fn valid_wrong_answers_pass_layout() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("✓ layout"), "{text}");
 }
+
+#[test]
+fn unreadable_wrong_folder_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "");
+    fs::write(dir.path().join("wrong"), "not a folder\n").unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("could not read wrong/"), "{text}");
+}
