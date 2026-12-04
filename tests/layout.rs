@@ -320,3 +320,47 @@ fn json_report_marks_tasks_docker_could_not_check() {
     );
     assert_eq!(report["summary"]["exit_code"], 1);
 }
+
+#[test]
+fn wrong_answers_need_a_script_and_a_plain_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "");
+    fs::create_dir_all(dir.path().join("wrong/no-script")).unwrap();
+    fs::create_dir_all(dir.path().join("wrong/two words")).unwrap();
+    fs::write(dir.path().join("wrong/two words/solve.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(dir.path().join("wrong/README.md"), "notes\n").unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("wrong/no-script has no solve.sh"), "{text}");
+    assert!(
+        text.contains("wrong/two words has a name gradelint can't report"),
+        "{text}"
+    );
+}
+
+#[test]
+fn valid_wrong_answers_pass_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "");
+    fs::create_dir_all(dir.path().join("wrong/multiply")).unwrap();
+    fs::write(dir.path().join("wrong/multiply/solve.sh"), "#!/bin/sh\n").unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+}
+
+#[test]
+fn unreadable_wrong_folder_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "");
+    fs::write(dir.path().join("wrong"), "not a folder\n").unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("could not read wrong/"), "{text}");
+}

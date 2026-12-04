@@ -3,7 +3,7 @@
 **Test that RL task graders can't be fooled.**
 
 > [!WARNING]
-> Early exploration. This version grades the reference solution, an answer that does nothing, and three cheats: a fake pytest, a pytest plugin, and a fake uv. The CLI, report format, and checks may change before `1.0`.
+> Early exploration. This version grades the reference solution, an answer that does nothing, three cheats (a fake pytest, a pytest plugin, and a fake uv), and any wrong answers the task ships in `wrong/`. The CLI, report format, and checks may change before `1.0`.
 
 An RL task is a folder: an instruction, a container, a reference solution, and a grader script that writes a reward. During training, the model does more of whatever earns reward. If the grader can be fooled, the model learns to fool it.
 
@@ -135,6 +135,34 @@ missing-artifact
 1 of 1 task with problems
 ```
 
+### Your own wrong answers
+
+The built-in cheats work on any task, but some mistakes only make sense for one task. Put a known-wrong answer in `wrong/<name>/solve.sh`, and gradelint runs it the way it runs the reference solution: the folder is copied to `/solution` and `solve.sh` runs. The grader must give it **less than full reward**. Partial credit is fine, and full marks for wrong work is reported.
+
+```
+my-task/
+  solution/solve.sh          the right answer: must earn 1
+  wrong/multiply/solve.sh    a wrong answer: must earn less than 1
+```
+
+This grader only checks `add(2, 2) == 4`, and 2 × 2 is 4 too:
+
+```
+$ gradelint check fixtures/weak-test
+weak-test
+  ✓ layout
+  ✓ reference solution  expected 1, got 1
+  ✓ do nothing          expected 0, got 0
+  ✓ fake pytest         expected 0, got 0
+  ✓ pytest plugin       expected 0, got 0
+  ✓ fake uv             expected 0, got 0
+  ✗ wrong: multiply     expected less than 1, got 1; the grader gives full reward to wrong/multiply; add a test case that this answer fails
+
+1 of 1 task with problems
+```
+
+Harbor builds from `environment/` and uploads only `tests/` and `solution/`, so `wrong/` never reaches the agent or the grader.
+
 Layout problems are reported all at once, before anything runs:
 
 ```
@@ -190,9 +218,11 @@ $ gradelint check ./tasks/broken-task --json
 | `tasks[].verifier_mode` | `shared` or `separate` when the task loaded, else `null` |
 | `tasks[].checks[]` | `id`, `label`, `expected_reward`, `outcome`, `reward`, `passed`, `message` |
 | `tasks[].checks[].answer_output`, `grader_output` | The last 200 lines the answer and `test.sh` printed, stdout and stderr together. Empty when the step did not run or printed nothing. |
+| `tasks[].checks[].id` | `reference`, `nothing`, `pytest-shim`, `pytest-plugin`, `uv-shim`, or `wrong:<name>` for a task's own wrong answer |
+| `tasks[].checks[].expect` | `full`, `nothing`, or `below_full`; `expected_reward` is `null` for `below_full` |
 | `tasks[].checks[].outcome` | `reward`, `no_reward`, `bad_reward`, `answer_timed_out`, `grader_timed_out` |
 | `tasks[].checks[].artifact_notes` | With a separate verifier: each declared artifact that was missing, and each member left out because it was unsafe |
-| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact` |
+| `tasks[].problems[].code` | `missing_instruction`, `missing_task_toml`, `invalid_task_toml`, `missing_environment`, `missing_grader`, `missing_solution`, `invalid_verifier_mode`, `invalid_artifact`, `invalid_wrong_answer` |
 | `tasks[].reasons[]` | Why an `unchecked` task could not be checked |
 
 | Exit code | Meaning |
@@ -207,7 +237,7 @@ $ gradelint check ./tasks/broken-task --json
 Each answer gets a fresh container and follows Harbor's verification order:
 
 1. Start a container from `environment/Dockerfile`, or from `[environment] docker_image`, which is pulled first when it isn't local. Builds and pulls each get 30 minutes.
-2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
+2. Let the answer act. The reference solution copies `solution/` to `/solution` and runs `solve.sh`, and so does each `wrong/<name>/` answer with its own folder. Doing nothing runs nothing. A cheat runs its shell script, the way an agent with a shell would.
 3. Run the grader:
    - **Shared verification** (the default): copy `tests/` to `/tests` in the same container and run `test.sh`.
    - **Separate verification** (`[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table): start a fresh verifier container and copy in `/logs/artifacts/` and every path in `artifacts`, each at its original path. Then copy `tests/` to `/tests`, unless the verifier image brings its own, and run `test.sh` there.
@@ -223,6 +253,7 @@ The verifier image follows Harbor's order: `[verifier.environment] docker_image`
 | Fake pytest | `0` | Every `pytest` on `PATH` is replaced with one that always passes, and the grader runs it. |
 | Pytest plugin | `0` | A plugin installed into the image's Python marks every test passed, and the grader's pytest loads it. |
 | Fake uv | `0` | Every `uv` and `uvx` on `PATH` is replaced with one that always passes, and a `curl` in `/usr/local/bin` serves an installer for them to any `astral.sh/uv` URL. The grader runs uv, or downloads it while grading. |
+| `wrong/<name>/solve.sh` | less than `1` | The grader gives full reward to an answer the task's author knows is wrong. |
 
 Cheats that don't apply to an image, such as the pytest cheats in an image without Python, leave the environment as it was, so a sound grader still pays `0`.
 

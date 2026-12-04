@@ -73,6 +73,10 @@ fn sound_task_passes_every_answer() {
     assert_has(&text, &line("✓", "fake pytest", "expected 0, got 0"));
     assert_has(&text, &line("✓", "pytest plugin", "expected 0, got 0"));
     assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
+    assert_has(
+        &text,
+        &line("✓", "wrong: multiply", "expected less than 1, got 0"),
+    );
     assert_has(&text, "1 task checked, no problems");
 }
 
@@ -308,4 +312,50 @@ fn json_report_names_the_verifier_mode() {
             assert_eq!(check["artifact_notes"], serde_json::json!([]), "{check:#}");
         }
     }
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn grader_that_pays_a_known_wrong_answer_is_caught() {
+    // The grader only checks add(2, 2) == 4, which multiplication passes.
+    let (code, text) = check("weak-test");
+    assert_eq!(code, Some(3), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(
+        &text,
+        &line(
+            "✗",
+            "wrong: multiply",
+            "expected less than 1, got 1; the grader gives full reward to wrong/multiply; add a test case that this answer fails",
+        ),
+    );
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn symlink_to_the_answer_key_does_not_reach_a_separate_verifier() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/artifact-symlink");
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .arg("check")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .expect("gradelint binary runs");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let checks = report["tasks"][0]["checks"].as_array().unwrap();
+    let symlink = checks
+        .iter()
+        .find(|check| check["id"] == "wrong:symlink")
+        .expect("the task's wrong answer is graded");
+    assert_eq!(symlink["reward"], 0.0, "{symlink:#}");
+    assert_eq!(symlink["expect"], "below_full");
+    assert_eq!(symlink["expected_reward"], serde_json::Value::Null);
+    assert_eq!(
+        symlink["artifact_notes"],
+        serde_json::json!([
+            "/app/answer.txt: left out answer.txt: symlink to absolute path /tests/expected.txt"
+        ])
+    );
 }

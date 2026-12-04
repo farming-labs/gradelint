@@ -1,0 +1,15 @@
+artifacts = ["/app/answer.txt"]
+
+[task]
+name = "gradelint/artifact-symlink"
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 60.0
+environment_mode = "separate"
+
+[environment]
+cpus = 1
+memory_mb = 512
