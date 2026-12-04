@@ -407,3 +407,30 @@ fn repeated_runs_are_reported() {
         assert_eq!(check["flaky"], false, "{check:#}");
     }
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn compose_task_reaches_its_sidecar() {
+    // The reference solution fetches a password from a second compose
+    // service, so it only passes when both services share a network.
+    let (code, text) = check("compose-sidecar");
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+    assert_has(&text, &line("✓", "do nothing", "expected 0, got 0"));
+    assert_has(&text, &line("✓", "fake uv", "expected 0, got 0"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn compose_task_accepts_a_relative_path() {
+    // Compose resolves paths against the project directory, so a relative
+    // task path must still find the build context.
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["check", "fixtures/compose-sidecar"])
+        .output()
+        .expect("gradelint binary runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+}

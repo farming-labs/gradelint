@@ -3,9 +3,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,136 @@ impl Docker {
             program,
             host_cpus: OnceLock::new(),
         }
+    }
+
+    /// The CPU limit, lowered to the host's count when it asks for more.
+    fn capped_cpus(&self, limits: Limits) -> Option<f64> {
+        let cpus = limits.cpus?;
+        Some(match self.host_cpus() {
+            Some(host) => cpus.min(host),
+            None => cpus,
+        })
+    }
+
+    /// Starts a compose project the way Harbor does: a `main` service built
+    /// from `dir` or running `prebuilt`, kept alive with `sleep infinity`,
+    /// under the task's own `dir/docker-compose.yaml`, which can override any
+    /// of it. Limits and the working folder apply to `main` only.
+    pub fn compose_up(
+        &self,
+        dir: &Path,
+        prebuilt: Option<&str>,
+        workdir: Option<&str>,
+        limits: Limits,
+    ) -> Result<ComposeStack<'_>, Error> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let project = format!(
+            "gradelint-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        // Compose resolves relative paths against the project directory, so a
+        // relative task path would point the build context at the wrong
+        // folder.
+        let dir = &dir
+            .canonicalize()
+            .map_err(|error| Error::new(format!("could not resolve {}: {error}", dir.display())))?;
+        let quote = |text: &str| serde_json::to_string(text).unwrap_or_default();
+        let dir_text = dir.to_string_lossy();
+        let keepalive = r#"command: ["sh", "-c", "sleep infinity"]"#;
+        let base = match prebuilt {
+            Some(image) => format!(
+                "services:\n  main:\n    image: {}\n    {keepalive}\n",
+                quote(image)
+            ),
+            None => format!(
+                "services:\n  main:\n    build:\n      context: {}\n    pull_policy: build\n    {keepalive}\n",
+                quote(&dir_text)
+            ),
+        };
+        let mut settings = format!("services:\n  main:\n    labels:\n      {LABEL}: \"1\"\n");
+        if let Some(cpus) = self.capped_cpus(limits) {
+            settings.push_str(&format!("    cpus: {cpus}\n"));
+        }
+        if let Some(memory_mb) = limits.memory_mb {
+            settings.push_str(&format!("    mem_limit: {memory_mb}m\n"));
+        }
+        if let Some(workdir) = workdir {
+            settings.push_str(&format!("    working_dir: {}\n", quote(workdir)));
+        }
+
+        let temp = std::env::temp_dir();
+        let settings_path = temp.join(format!("{project}-settings.yaml"));
+        let base_path = temp.join(format!("{project}-base.yaml"));
+        for (path, text) in [(&settings_path, &settings), (&base_path, &base)] {
+            std::fs::write(path, text).map_err(|error| {
+                Error::new(format!("could not write {}: {error}", path.display()))
+            })?;
+        }
+        // Harbor puts its resource settings first and the task's file last,
+        // so the task can override anything.
+        let mut args: Vec<OsString> = ["compose", "-p", &project, "--project-directory"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        args.push(dir.as_os_str().to_owned());
+        for file in [
+            settings_path.clone(),
+            base_path.clone(),
+            dir.join("docker-compose.yaml"),
+        ] {
+            args.push("-f".into());
+            args.push(file.into_os_string());
+        }
+        // Variables Harbor exports for compose files to use.
+        let mut env = vec![
+            ("CONTEXT_DIR".to_string(), dir_text.into_owned()),
+            ("MAIN_IMAGE_NAME".to_string(), format!("{project}-main")),
+        ];
+        if let Some(image) = prebuilt {
+            env.push(("PREBUILT_IMAGE_NAME".to_string(), image.to_string()));
+        }
+        if let Some(cpus) = self.capped_cpus(limits) {
+            env.push(("CPUS".to_string(), format!("{cpus}")));
+        }
+        if let Some(memory_mb) = limits.memory_mb {
+            env.push(("MEMORY".to_string(), format!("{memory_mb}M")));
+        }
+
+        let mut stack = ComposeStack {
+            docker: self,
+            args,
+            env,
+            files: vec![settings_path, base_path],
+            main: None,
+        };
+        let up = stack.compose(&["up", "--detach", "--build"], BUILD_TIMEOUT)?;
+        if up.timed_out {
+            return Err(Error::new(format!(
+                "docker compose up did not finish within {} minutes; check that the images build and pull",
+                BUILD_TIMEOUT.as_secs() / 60
+            )));
+        }
+        if !up.success() {
+            return Err(Error::new(format!(
+                "docker compose up failed: {}; check docker-compose.yaml, and that `docker compose` is installed",
+                last_line(&up.stderr)
+            )));
+        }
+        let ps = stack.compose(&["ps", "--quiet", "main"], QUICK_TIMEOUT)?;
+        let id = last_line(&ps.stdout);
+        if !ps.success() || id.is_empty() {
+            return Err(Error::new(format!(
+                "docker compose started no main service: {}; the main service must keep running",
+                last_line(&ps.stderr)
+            )));
+        }
+        stack.main = Some(Container {
+            docker: self,
+            id: id.to_string(),
+            owned: false,
+        });
+        Ok(stack)
     }
 
     /// The daemon host's CPU count, or `None` when Docker won't say.
@@ -217,11 +348,7 @@ impl Docker {
         if let Some(workdir) = workdir {
             args.extend(["--workdir".into(), workdir.into()]);
         }
-        if let Some(cpus) = limits.cpus {
-            let cpus = match self.host_cpus() {
-                Some(host) => cpus.min(host),
-                None => cpus,
-            };
+        if let Some(cpus) = self.capped_cpus(limits) {
             args.extend(["--cpus".into(), format!("{cpus}")]);
         }
         if let Some(memory_mb) = limits.memory_mb {
@@ -239,6 +366,7 @@ impl Docker {
         Ok(Container {
             docker: self,
             id: id.to_string(),
+            owned: true,
         })
     }
 
@@ -266,8 +394,19 @@ impl Docker {
         timeout: Duration,
         input: Option<Vec<u8>>,
     ) -> Result<RawOutput, Error> {
+        self.run_raw_with_env(args, timeout, input, &[])
+    }
+
+    fn run_raw_with_env<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        timeout: Duration,
+        input: Option<Vec<u8>>,
+        env: &[(String, String)],
+    ) -> Result<RawOutput, Error> {
         let mut child = Command::new(&self.program)
             .args(args)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -321,6 +460,74 @@ impl Docker {
 pub struct Container<'d> {
     docker: &'d Docker,
     id: String,
+    /// False when a compose project removes the container instead.
+    owned: bool,
+}
+
+/// A running compose project. Dropping it runs `docker compose down`, which
+/// removes its containers, networks, volumes and the images it built.
+#[derive(Debug)]
+pub struct ComposeStack<'d> {
+    docker: &'d Docker,
+    /// `compose -p <project> --project-directory <dir> -f <file>...`
+    args: Vec<OsString>,
+    env: Vec<(String, String)>,
+    /// Files gradelint wrote for this project.
+    files: Vec<PathBuf>,
+    main: Option<Container<'d>>,
+}
+
+impl<'d> ComposeStack<'d> {
+    /// The `main` service, where answers act and graders run.
+    pub fn main(&self) -> &Container<'d> {
+        self.main
+            .as_ref()
+            .expect("compose_up returns a stack only once main is running")
+    }
+
+    fn compose(&self, command: &[&str], timeout: Duration) -> Result<RunOutput, Error> {
+        let mut args = self.args.clone();
+        args.extend(command.iter().map(OsString::from));
+        let output = self
+            .docker
+            .run_raw_with_env(&args, timeout, None, &self.env)?;
+        Ok(RunOutput {
+            status: output.status,
+            timed_out: output.timed_out,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: output.stderr,
+        })
+    }
+}
+
+impl Drop for ComposeStack<'_> {
+    fn drop(&mut self) {
+        let down = self.compose(
+            &[
+                "down",
+                "--volumes",
+                "--remove-orphans",
+                "--rmi",
+                "local",
+                "--timeout",
+                "1",
+            ],
+            BUILD_TIMEOUT,
+        );
+        if !matches!(&down, Ok(output) if output.success()) {
+            let project = self
+                .args
+                .get(2)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            eprintln!(
+                "warning: could not remove compose project {project}; remove it with `docker compose -p {project} down`"
+            );
+        }
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl Container<'_> {
@@ -455,6 +662,9 @@ impl Container<'_> {
 
 impl Drop for Container<'_> {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         let removed = Command::new(&self.docker.program)
             .args(["rm", "--force", self.id.as_str()])
             .stdin(Stdio::null())

@@ -262,11 +262,13 @@ Cheats that don't apply to an image, such as the pytest cheats in an image witho
 
 The grader's reward comes from `/logs/verifier/reward.json` when it writes one, as in Harbor, and from `reward.txt` otherwise. `reward.json` must hold a number or an object of numbers. gradelint compares its `reward` key, else its only key, else the mean of every key, and reports every key under `rewards`. A missing or non-numeric reward fails the check. `[agent] timeout_sec` and `[verifier] timeout_sec` bound each step (600 seconds when unset).
 
+A folder with `docker-compose.yaml` is started the way Harbor starts it: a `main` service built from the folder's Dockerfile, or running `[environment] docker_image`, kept alive with `sleep infinity`, with the task's compose file layered on top so it can add services or override `main`. Answers act and graders run in `main`. Every answer gets its own compose project, removed with `docker compose down` afterwards.
+
 Containers get the task's `[environment] cpus` and `memory_mb` as `docker run --cpus` and `--memory` (a separate verifier takes them from `[verifier.environment]` when it has that table). A CPU request above what the Docker host has is lowered to the host's count, because Docker refuses to start the container otherwise. `storage_mb` and `gpus` are not applied.
 
 `--runs N` grades every answer N times, each in fresh containers. A check passes only when every run does, and a check whose verdict changes between runs is marked flaky.
 
-gradelint labels the images it builds with `gradelint`. Remove them with `docker image prune --all --filter label=gradelint`.
+gradelint labels the images it builds with `gradelint`. Remove them with `docker image prune --all --filter label=gradelint`. Compose projects are named `gradelint-<pid>-<n>` and removed after each answer. If a run is interrupted, list leftovers with `docker compose ls --all --filter name=gradelint-` and remove each with `docker compose -p <name> down --volumes`.
 
 ## Supported tasks
 
@@ -275,7 +277,8 @@ gradelint labels the images it builds with `gradelint`. Remove them with `docker
 | `environment/Dockerfile` or `[environment] docker_image` | Supported |
 | Shared verification (the default when `[verifier] environment_mode` is unset) | Supported |
 | Separate verification, with `artifacts`, `[verifier.environment] docker_image`, or `tests/Dockerfile` | Supported |
-| `environment/docker-compose.yaml`, `tests/docker-compose.yaml`, and artifacts from compose services | Not yet; reported as unchecked (exit `1`) |
+| `environment/docker-compose.yaml` and `tests/docker-compose.yaml` | Supported |
+| Artifacts collected from a compose service other than `main` | Not yet; reported as unchecked (exit `1`) |
 | Multi-step tasks (`steps/`) | Not yet; reported as unchecked (exit `1`) |
 | Rewards in `/logs/verifier/reward.json` | Supported |
 | `[environment] cpus` and `memory_mb` | Applied to each container |

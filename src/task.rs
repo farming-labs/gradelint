@@ -82,6 +82,32 @@ pub enum Environment {
     Dockerfile { context: PathBuf },
     /// Run a prebuilt image named by `[environment] docker_image`.
     Image(String),
+    /// Start `dir/docker-compose.yaml` with a `main` service that is built
+    /// from `dir/Dockerfile`, or runs `prebuilt` when the task names an image,
+    /// as Harbor does. Answers act and graders run in `main`.
+    Compose {
+        dir: PathBuf,
+        prebuilt: Option<String>,
+    },
+}
+
+/// The environment Harbor runs from `dir`: a compose project when it holds
+/// `docker-compose.yaml`, else `prebuilt`, else `dir/Dockerfile`.
+fn environment_in(dir: &Path, prebuilt: Option<String>) -> Option<Environment> {
+    if dir.join("docker-compose.yaml").is_file() {
+        Some(Environment::Compose {
+            dir: dir.to_path_buf(),
+            prebuilt,
+        })
+    } else if let Some(image) = prebuilt {
+        Some(Environment::Image(image))
+    } else if dir.join("Dockerfile").is_file() {
+        Some(Environment::Dockerfile {
+            context: dir.to_path_buf(),
+        })
+    } else {
+        None
+    }
 }
 
 /// Why a folder can't be checked.
@@ -323,33 +349,23 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
     };
 
     let environment_dir = root.join("environment");
-    let environment = if let Some(image) = config.environment.docker_image.clone() {
-        Some(Environment::Image(image))
-    } else if environment_dir.join("Dockerfile").is_file() {
-        Some(Environment::Dockerfile {
-            context: environment_dir,
-        })
-    } else if environment_dir.join("docker-compose.yaml").is_file()
-        || environment_dir.join("docker-compose.yml").is_file()
-    {
-        problems.push(Problem::new(
-            ProblemCode::UnsupportedCompose,
-            "docker-compose environments are not supported yet; use environment/Dockerfile or [environment] docker_image",
-        ));
-        None
-    } else {
+    let environment = environment_in(&environment_dir, config.environment.docker_image.clone());
+    if environment.is_none() {
         problems.push(Problem::new(
             ProblemCode::MissingEnvironment,
-            "missing environment/Dockerfile; add one or set [environment] docker_image in task.toml",
+            if environment_dir.join("docker-compose.yml").is_file() {
+                "missing environment/Dockerfile; Harbor reads environment/docker-compose.yaml, so rename docker-compose.yml"
+            } else {
+                "missing environment/Dockerfile; add one or set [environment] docker_image in task.toml"
+            },
         ));
-        None
-    };
+    }
 
     let tests_dir = root.join("tests");
     let separate = verifier_mode(&config.verifier, &mut problems);
     let artifacts = artifacts(&config.artifacts, &mut problems);
     let verifier_definition = separate
-        .then(|| separate_environment(&config, root, &mut problems))
+        .then(|| separate_environment(&config, root))
         .flatten();
     let bundled_tests = verifier_definition
         .as_ref()
@@ -498,15 +514,12 @@ fn verifier_mode(verifier: &VerifierSection, problems: &mut Vec<Problem>) -> boo
     }
 }
 
-/// The separate verifier's image, in Harbor's order: `[verifier.environment]
-/// docker_image`, then `tests/Dockerfile` (both bring their own `/tests`),
-/// then the agent's image or Dockerfile with `tests/` copied in. The flag is
-/// true when the image brings its own tests.
-fn separate_environment(
-    config: &TaskToml,
-    root: &Path,
-    problems: &mut Vec<Problem>,
-) -> Option<(Environment, bool)> {
+/// The separate verifier's environment, in Harbor's order: `[verifier.environment]
+/// docker_image`, then `tests/Dockerfile` or `tests/docker-compose.yaml`
+/// (these bring their own `/tests`), then the agent's environment with
+/// `tests/` copied in. The flag is true when the environment brings its own
+/// tests.
+fn separate_environment(config: &TaskToml, root: &Path) -> Option<(Environment, bool)> {
     let tests_dir = root.join("tests");
     if let Some(image) = config
         .verifier
@@ -514,29 +527,17 @@ fn separate_environment(
         .as_ref()
         .and_then(|section| section.docker_image.clone())
     {
-        return Some((Environment::Image(image), true));
+        return environment_in(&tests_dir, Some(image)).map(|environment| (environment, true));
     }
-    if tests_dir.join("Dockerfile").is_file() {
-        return Some((Environment::Dockerfile { context: tests_dir }, true));
+    if tests_dir.join("Dockerfile").is_file() || tests_dir.join("docker-compose.yaml").is_file() {
+        return environment_in(&tests_dir, None).map(|environment| (environment, true));
     }
-    if tests_dir.join("docker-compose.yaml").is_file() {
-        problems.push(Problem::new(
-            ProblemCode::UnsupportedCompose,
-            "docker-compose verifier environments (tests/docker-compose.yaml) are not supported yet; use tests/Dockerfile or [verifier.environment] docker_image",
-        ));
-        return None;
-    }
-    if let Some(image) = config.environment.docker_image.clone() {
-        return Some((Environment::Image(image), false));
-    }
-    let environment_dir = root.join("environment");
-    // A missing or compose agent environment is already reported.
-    environment_dir.join("Dockerfile").is_file().then_some((
-        Environment::Dockerfile {
-            context: environment_dir,
-        },
-        false,
-    ))
+    // A missing agent environment is already reported.
+    environment_in(
+        &root.join("environment"),
+        config.environment.docker_image.clone(),
+    )
+    .map(|environment| (environment, false))
 }
 
 /// Validates `artifacts` the way Harbor does: absolute container paths with

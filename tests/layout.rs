@@ -189,30 +189,62 @@ fn artifacts_must_be_absolute_container_paths() {
 }
 
 #[test]
-fn compose_verifiers_and_sidecar_artifacts_are_unsupported() {
+fn sidecar_artifacts_are_unsupported() {
     let dir = tempfile::tempdir().unwrap();
     write_task(
         dir.path(),
         "artifacts = [{ source = \"/data/dump.sql\", service = \"db\" }]\n\
          [verifier]\nenvironment_mode = \"separate\"\n",
     );
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("artifacts from docker-compose service \"db\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn compose_environments_pass_layout() {
+    // An agent environment, and a verifier that brings its own compose file.
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "[verifier]\nenvironment_mode = \"separate\"\n");
+    fs::write(
+        dir.path().join("environment/docker-compose.yaml"),
+        "services:\n  db:\n    image: postgres:16\n",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("tests/docker-compose.yaml"),
+        "services: {}\n",
+    )
+    .unwrap();
+    fs::remove_file(dir.path().join("tests/test.sh")).unwrap();
+
+    let output = check(&[dir.path()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("✓ layout"), "{text}");
+    assert!(!text.contains("not supported yet"), "{text}");
+}
+
+#[test]
+fn compose_yml_is_not_read_by_harbor() {
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), "");
+    fs::remove_file(dir.path().join("environment/Dockerfile")).unwrap();
+    fs::write(
+        dir.path().join("environment/docker-compose.yml"),
         "services: {}\n",
     )
     .unwrap();
 
     let output = check(&[dir.path()]);
     let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("docker-compose verifier environments (tests/docker-compose.yaml)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("artifacts from docker-compose service \"db\""),
-        "{text}"
-    );
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    assert!(text.contains("so rename docker-compose.yml"), "{text}");
 }
 
 #[test]
