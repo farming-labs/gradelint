@@ -32,6 +32,15 @@ pub struct Task {
     pub verifier: Verifier,
     /// The task's own known-wrong answers from `wrong/<name>/`, by name.
     pub wrong_answers: Vec<WrongAnswer>,
+    /// `[environment] cpus` and `memory_mb`, applied to the agent's container.
+    pub resources: Resources,
+}
+
+/// CPU and memory limits from an environment table. `None` means no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Resources {
+    pub cpus: Option<f64>,
+    pub memory_mb: Option<u64>,
 }
 
 /// A known-wrong answer a task author ships in `wrong/<name>/solve.sh`.
@@ -44,7 +53,7 @@ pub struct WrongAnswer {
 }
 
 /// Where `tests/test.sh` runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Verifier {
     /// In the container the agent used, after `tests/` is copied to `/tests`.
     Shared,
@@ -53,7 +62,7 @@ pub enum Verifier {
 }
 
 /// A verifier container of its own, as Harbor resolves it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SeparateVerifier {
     pub environment: Environment,
     /// True when the verifier image provides `/tests` itself, so `tests/`
@@ -62,6 +71,8 @@ pub struct SeparateVerifier {
     pub workdir: Option<String>,
     /// Declared `artifacts`, without the `/logs/artifacts` convention entry.
     pub artifacts: Vec<Artifact>,
+    /// From `[verifier.environment]` when there is one, else `[environment]`.
+    pub resources: Resources,
 }
 
 /// Where the task's container comes from.
@@ -178,6 +189,23 @@ struct VerifierSection {
 struct EnvironmentSection {
     docker_image: Option<String>,
     workdir: Option<String>,
+    /// An integer or a float in Harbor.
+    cpus: Option<toml::Value>,
+    memory_mb: Option<u64>,
+}
+
+impl EnvironmentSection {
+    fn resources(&self) -> Resources {
+        let cpus = match &self.cpus {
+            Some(toml::Value::Integer(cpus)) => Some(*cpus as f64),
+            Some(toml::Value::Float(cpus)) => Some(*cpus),
+            _ => None,
+        };
+        Resources {
+            cpus: cpus.filter(|cpus| cpus.is_finite() && *cpus > 0.0),
+            memory_mb: self.memory_mb.filter(|memory| *memory > 0),
+        }
+    }
 }
 
 /// True when `dir` looks like a single task rather than a folder of tasks.
@@ -336,10 +364,17 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
                 None => config.environment.workdir.clone(),
             },
             artifacts,
+            resources: config
+                .verifier
+                .environment
+                .as_ref()
+                .unwrap_or(&config.environment)
+                .resources(),
         }),
         None => Verifier::Shared,
     };
 
+    let resources = config.environment.resources();
     match environment {
         Some(environment) if problems.is_empty() => Ok(Task {
             root: root.to_path_buf(),
@@ -352,6 +387,7 @@ pub fn load(root: &Path) -> Result<Task, Vec<Problem>> {
             verifier_timeout,
             verifier,
             wrong_answers,
+            resources,
         }),
         _ => Err(problems),
     }

@@ -359,3 +359,51 @@ fn symlink_to_the_answer_key_does_not_reach_a_separate_verifier() {
         ])
     );
 }
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn reward_json_is_read_by_its_reward_key() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/reward-json");
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .arg("check")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .expect("gradelint binary runs");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    let checks = report["tasks"][0]["checks"].as_array().unwrap();
+    assert_eq!(checks[0]["id"], "reference");
+    assert_eq!(checks[0]["reward"], 1.0);
+    assert_eq!(
+        checks[0]["rewards"],
+        serde_json::json!({ "correctness": 1.0, "reward": 1.0, "style": 1.0 })
+    );
+    assert_eq!(checks[1]["id"], "nothing");
+    assert_eq!(checks[1]["reward"], 0.0);
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn task_cpu_and_memory_limits_reach_the_container() {
+    let (code, text) = check("resource-limits");
+    assert_eq!(code, Some(0), "{text}");
+    assert_has(&text, &line("✓", "reference solution", "expected 1, got 1"));
+}
+
+#[test]
+#[ignore = "needs a running Docker daemon"]
+fn repeated_runs_are_reported() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/good-task");
+    let output = Command::new(env!("CARGO_BIN_EXE_gradelint"))
+        .args(["check", "--json", "--runs", "2"])
+        .arg(&path)
+        .output()
+        .expect("gradelint binary runs");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{report:#}");
+    for check in report["tasks"][0]["checks"].as_array().unwrap() {
+        assert_eq!(check["runs"].as_array().unwrap().len(), 2, "{check:#}");
+        assert_eq!(check["flaky"], false, "{check:#}");
+    }
+}

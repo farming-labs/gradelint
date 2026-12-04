@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,15 @@ pub enum PathKind {
 #[derive(Debug, Clone)]
 pub struct Docker {
     program: OsString,
+    /// CPUs the daemon's host has, asked once.
+    host_cpus: OnceLock<Option<f64>>,
+}
+
+/// Limits for one container. `None` leaves Docker's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Limits {
+    pub cpus: Option<f64>,
+    pub memory_mb: Option<u64>,
 }
 
 impl Docker {
@@ -93,7 +103,24 @@ impl Docker {
         let program = std::env::var_os(PROGRAM_ENV)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| OsString::from("docker"));
-        Self { program }
+        Self {
+            program,
+            host_cpus: OnceLock::new(),
+        }
+    }
+
+    /// The daemon host's CPU count, or `None` when Docker won't say.
+    fn host_cpus(&self) -> Option<f64> {
+        *self.host_cpus.get_or_init(|| {
+            let output = self
+                .run(&["info", "--format", "{{.NCPU}}"], QUICK_TIMEOUT)
+                .ok()?;
+            output
+                .success()
+                .then(|| output.stdout.trim().parse::<f64>().ok())
+                .flatten()
+                .filter(|cpus| *cpus > 0.0)
+        })
     }
 
     /// Fails unless the CLI runs and can reach its daemon.
@@ -169,21 +196,38 @@ impl Docker {
     }
 
     /// Starts a container from `image` that stays up until it is dropped.
-    pub fn start(&self, image: &str, workdir: Option<&str>) -> Result<Container<'_>, Error> {
+    /// A CPU limit above what the host has is lowered to the host's count,
+    /// since Docker refuses to start the container otherwise.
+    pub fn start(
+        &self,
+        image: &str,
+        workdir: Option<&str>,
+        limits: Limits,
+    ) -> Result<Container<'_>, Error> {
         let label = format!("{LABEL}=1");
         let mut args = vec![
-            "run",
-            "--detach",
-            "--rm",
-            "--label",
-            &label,
-            "--entrypoint",
-            "sleep",
+            "run".to_string(),
+            "--detach".into(),
+            "--rm".into(),
+            "--label".into(),
+            label,
+            "--entrypoint".into(),
+            "sleep".into(),
         ];
         if let Some(workdir) = workdir {
-            args.extend(["--workdir", workdir]);
+            args.extend(["--workdir".into(), workdir.into()]);
         }
-        args.extend([image, KEEPALIVE_SECONDS]);
+        if let Some(cpus) = limits.cpus {
+            let cpus = match self.host_cpus() {
+                Some(host) => cpus.min(host),
+                None => cpus,
+            };
+            args.extend(["--cpus".into(), format!("{cpus}")]);
+        }
+        if let Some(memory_mb) = limits.memory_mb {
+            args.extend(["--memory".into(), format!("{memory_mb}m")]);
+        }
+        args.extend([image.into(), KEEPALIVE_SECONDS.into()]);
         let output = self.run(&args, QUICK_TIMEOUT)?;
         let id = last_line(&output.stdout);
         if !output.success() || id.is_empty() {
@@ -475,6 +519,7 @@ mod tests {
     fn missing_program_names_the_fix() {
         let docker = Docker {
             program: OsString::from("gradelint-no-such-docker"),
+            host_cpus: OnceLock::new(),
         };
         let error = docker.check_available().unwrap_err().to_string();
         assert!(

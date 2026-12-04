@@ -5,6 +5,9 @@
 - Separate verification. A task with `[verifier] environment_mode = "separate"`, or a `[verifier.environment]` table without `environment_mode = "shared"` (that combination is invalid), is graded in a fresh verifier container that receives `/logs/artifacts/` and the paths in `artifacts`, rebuilt the way Harbor's tarfile `data` filter rebuilds them. The verifier image follows Harbor's order: `[verifier.environment] docker_image`, `tests/Dockerfile`, then the agent's image.
 - When a check fails in a separate verifier, the report lists each declared artifact that was missing and each member that was left out. JSON: `tasks[].verifier_mode` and `checks[].artifact_notes`.
 - Task-specific wrong answers. Each `wrong/<name>/solve.sh` runs like the reference solution, and the grader must give it less than full reward. Checks gain an `expect` key (`full`, `nothing`, `below_full`), and `expected_reward` is `null` for `below_full`. A wrong answer without `solve.sh` or with an unusual name is reported as `invalid_wrong_answer`.
+- `reward.json` is read, and preferred over `reward.txt` as in Harbor: its `reward` key, else its only key, else the mean. Checks report every key under `rewards`.
+- Containers run with the task's `cpus` and `memory_mb`. CPUs are capped at the Docker host's count.
+- `--runs N` grades each answer N times. A check passes only when every run does, and checks report each run and whether the verdict was flaky.
 - New problem code `invalid_artifact` for an `artifacts` entry that isn't an absolute path or contains `..`.
 
 ## 0.1.0

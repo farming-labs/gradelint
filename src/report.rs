@@ -66,13 +66,7 @@ fn task_json(report: &TaskReport) -> Value {
 }
 
 fn check_json(result: &CheckResult) -> Value {
-    let (outcome, reward) = match &result.graded {
-        Graded::Reward(reward) => ("reward", Some(*reward)),
-        Graded::NoReward => ("no_reward", None),
-        Graded::BadReward(_) => ("bad_reward", None),
-        Graded::AnswerTimedOut(_) => ("answer_timed_out", None),
-        Graded::GraderTimedOut(_) => ("grader_timed_out", None),
-    };
+    let (outcome, reward) = outcome(&result.graded);
     json!({
         "id": result.answer.id,
         "label": result.answer.label,
@@ -85,5 +79,28 @@ fn check_json(result: &CheckResult) -> Value {
         "answer_output": result.answer_output,
         "grader_output": result.grader_output,
         "artifact_notes": result.artifact_notes,
+        "rewards": result.metrics.as_ref().map(|metrics| {
+            metrics
+                .iter()
+                .map(|(name, value)| (name.clone(), json!(value)))
+                .collect::<serde_json::Map<String, Value>>()
+        }),
+        "runs": result.runs.iter().map(run_json).collect::<Vec<_>>(),
+        "flaky": result.flaky(),
     })
+}
+
+fn run_json(graded: &Graded) -> Value {
+    let (outcome, reward) = outcome(graded);
+    json!({ "outcome": outcome, "reward": reward })
+}
+
+fn outcome(graded: &Graded) -> (&'static str, Option<f64>) {
+    match graded {
+        Graded::Reward(reward) => ("reward", Some(*reward)),
+        Graded::NoReward => ("no_reward", None),
+        Graded::BadReward(_) => ("bad_reward", None),
+        Graded::AnswerTimedOut(_) => ("answer_timed_out", None),
+        Graded::GraderTimedOut(_) => ("grader_timed_out", None),
+    }
 }

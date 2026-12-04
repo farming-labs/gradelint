@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use crate::artifacts::{self, Artifact, Layout};
 use crate::cheats;
-use crate::docker::{Container, Docker, PathKind};
-use crate::task::{self, Environment, Problem, Task, Verifier, WrongAnswer};
+use crate::docker::{Container, Docker, Limits, PathKind};
+use crate::task::{self, Environment, Problem, Resources, Task, Verifier, WrongAnswer};
 
 const REWARD_TXT: &str = "/logs/verifier/reward.txt";
 const REWARD_JSON: &str = "/logs/verifier/reward.json";
@@ -23,6 +23,20 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How much of each step's output a report keeps.
 const OUTPUT_TAIL_LINES: usize = 200;
 const OUTPUT_LINE_CHARS: usize = 400;
+
+/// How to check tasks.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// How many times each answer is graded, each in fresh containers. A
+    /// check passes only when every run does.
+    pub runs: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { runs: 1 }
+    }
+}
 
 /// The reward an answer should earn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,20 +212,61 @@ pub struct CheckResult {
     /// Artifacts that were missing or had members left out on their way to
     /// a separate verifier.
     pub artifact_notes: Vec<String>,
+    /// Every run's outcome when the answer was graded more than once.
+    /// `graded` is the first run that failed, or the last run.
+    pub runs: Vec<Graded>,
+    /// Every metric in `reward.json`, when the grader wrote one.
+    pub metrics: Option<Vec<(String, f64)>>,
+}
+
+/// Whether one outcome meets an expectation.
+fn meets(expect: Expect, graded: &Graded) -> bool {
+    match (expect, graded) {
+        (Expect::Full, Graded::Reward(reward)) => *reward >= 1.0,
+        (Expect::Nothing, Graded::Reward(reward)) => *reward <= 0.0,
+        (Expect::BelowFull, Graded::Reward(reward)) => *reward < 1.0,
+        _ => false,
+    }
 }
 
 impl CheckResult {
     pub fn passed(&self) -> bool {
-        match (self.answer.expect, &self.graded) {
-            (Expect::Full, Graded::Reward(reward)) => *reward >= 1.0,
-            (Expect::Nothing, Graded::Reward(reward)) => *reward <= 0.0,
-            (Expect::BelowFull, Graded::Reward(reward)) => *reward < 1.0,
-            _ => false,
+        meets(self.answer.expect, &self.graded)
+            && self.runs.iter().all(|run| meets(self.answer.expect, run))
+    }
+
+    /// Runs that met the expectation, out of all runs.
+    pub fn tally(&self) -> (usize, usize) {
+        if self.runs.is_empty() {
+            return (usize::from(self.passed()), 1);
+        }
+        let passed = self
+            .runs
+            .iter()
+            .filter(|run| meets(self.answer.expect, run))
+            .count();
+        (passed, self.runs.len())
+    }
+
+    /// True when some runs met the expectation and others didn't.
+    pub fn flaky(&self) -> bool {
+        let (passed, total) = self.tally();
+        passed > 0 && passed < total
+    }
+
+    /// `expected 1, got 0`, plus the remedy when the check failed, and how
+    /// many runs passed when the verdict changed between runs.
+    pub fn describe(&self) -> String {
+        let text = self.describe_graded();
+        if self.flaky() {
+            let (passed, total) = self.tally();
+            format!("{text}; passed {passed} of {total} runs, so the grader is flaky")
+        } else {
+            text
         }
     }
 
-    /// `expected 1, got 0`, plus the remedy when the check failed.
-    pub fn describe(&self) -> String {
+    fn describe_graded(&self) -> String {
         let expected = self.answer.expect.label();
         let got = match &self.graded {
             Graded::Reward(reward) => format!("got {}", format_reward(*reward)),
@@ -222,7 +277,7 @@ impl CheckResult {
             }
             Graded::BadReward(text) => {
                 return format!(
-                    "expected {expected}, got {text:?}; {REWARD_TXT} must hold a single number"
+                    "expected {expected}, got {text:?}; {REWARD_TXT} must hold a single number, and {REWARD_JSON} an object of numbers"
                 );
             }
             Graded::AnswerTimedOut(limit) => {
@@ -238,7 +293,7 @@ impl CheckResult {
                 );
             }
         };
-        if self.passed() {
+        if meets(self.answer.expect, &self.graded) {
             format!("expected {expected}, {got}")
         } else if self.explained_by_nothing {
             format!("expected {expected}, {got}; doing nothing earns reward too, so fix that first")
@@ -290,7 +345,7 @@ impl TaskReport {
 }
 
 /// Loads every task, then grades each loadable one with every answer.
-pub fn check_tasks(roots: &[PathBuf], docker: &Docker) -> Vec<TaskReport> {
+pub fn check_tasks(roots: &[PathBuf], docker: &Docker, options: Options) -> Vec<TaskReport> {
     let loaded: Vec<_> = roots.iter().map(|root| (root, task::load(root))).collect();
 
     let needs_docker = loaded.iter().any(|(_, task)| task.is_ok());
@@ -313,7 +368,7 @@ pub fn check_tasks(roots: &[PathBuf], docker: &Docker) -> Vec<TaskReport> {
                     layout_ok: true,
                     reasons: vec![error.to_string()],
                 },
-                (Ok(task), None) => match grade_task(docker, &task) {
+                (Ok(task), None) => match grade_task(docker, &task, options) {
                     Ok(results) => TaskStatus::Checked(results),
                     Err(message) => TaskStatus::Unchecked {
                         layout_ok: true,
@@ -369,10 +424,18 @@ enum Grader<'t> {
         workdir: Option<&'t str>,
         bundled_tests: bool,
         artifacts: Vec<Artifact>,
+        limits: Limits,
     },
 }
 
-fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> {
+fn limits(resources: Resources) -> Limits {
+    Limits {
+        cpus: resources.cpus,
+        memory_mb: resources.memory_mb,
+    }
+}
+
+fn grade_task(docker: &Docker, task: &Task, options: Options) -> Result<Vec<CheckResult>, String> {
     let agent_image = image(docker, &task.environment, "environment/Dockerfile")?;
     let grader = match &task.verifier {
         Verifier::Shared => Grader::Shared,
@@ -381,6 +444,7 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
             workdir: verifier.workdir.as_deref(),
             bundled_tests: verifier.bundled_tests,
             artifacts: artifacts::with_convention(&verifier.artifacts),
+            limits: limits(verifier.resources),
         },
     };
     let answers = ANSWERS
@@ -389,10 +453,24 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
         .chain(task.wrong_answers.iter().map(Answer::wrong));
     let mut results = answers
         .map(|answer| {
-            let container = docker
-                .start(&agent_image, task.workdir.as_deref())
-                .map_err(|e| e.to_string())?;
-            let graded = grade(docker, &container, &grader, task, &answer)?;
+            let mut gradings = Vec::with_capacity(options.runs);
+            for _ in 0..options.runs.max(1) {
+                let container = docker
+                    .start(
+                        &agent_image,
+                        task.workdir.as_deref(),
+                        limits(task.resources),
+                    )
+                    .map_err(|e| e.to_string())?;
+                gradings.push(grade(docker, &container, &grader, task, &answer)?);
+            }
+            let runs: Vec<Graded> = gradings.iter().map(|run| run.graded.clone()).collect();
+            // Report the first run that failed, so its output explains why.
+            let shown = gradings
+                .iter()
+                .position(|run| !meets(answer.expect, &run.graded))
+                .unwrap_or(gradings.len() - 1);
+            let graded = gradings.swap_remove(shown);
             Ok(CheckResult {
                 answer,
                 graded: graded.graded,
@@ -401,6 +479,8 @@ fn grade_task(docker: &Docker, task: &Task) -> Result<Vec<CheckResult>, String> 
                 grader_output: graded.grader_output,
                 separate: matches!(grader, Grader::Separate { .. }),
                 artifact_notes: graded.artifact_notes,
+                runs: if options.runs > 1 { runs } else { Vec::new() },
+                metrics: graded.metrics,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -427,6 +507,7 @@ struct Grading {
     answer_output: String,
     grader_output: String,
     artifact_notes: Vec<String>,
+    metrics: Option<Vec<(String, f64)>>,
 }
 
 fn make_dirs(container: &Container<'_>, dirs: &[&str]) -> Result<(), String> {
@@ -497,6 +578,7 @@ fn grade(
             answer_output,
             grader_output: String::new(),
             artifact_notes: Vec::new(),
+            metrics: None,
         });
     }
 
@@ -507,8 +589,11 @@ fn grade(
             workdir,
             bundled_tests,
             artifacts,
+            limits,
         } => {
-            let verifier = docker.start(image, *workdir).map_err(|e| e.to_string())?;
+            let verifier = docker
+                .start(image, *workdir, *limits)
+                .map_err(|e| e.to_string())?;
             make_dirs(&verifier, &["/logs/verifier"])?;
             let notes = transfer(container, &verifier, artifacts)?;
             run_grader(&verifier, task, !bundled_tests, answer_output, notes)
@@ -542,27 +627,65 @@ fn run_grader(
             answer_output,
             grader_output,
             artifact_notes,
+            metrics: None,
         });
     }
 
-    if container
+    // Harbor prefers reward.json when the grader writes both.
+    let (graded, metrics) = if container
         .file_exists(REWARD_JSON)
         .map_err(|e| e.to_string())?
     {
-        return Err(format!(
-            "test.sh wrote {REWARD_JSON}, which is not supported yet; write the reward to {REWARD_TXT}"
-        ));
-    }
-    let text = container.read_file(REWARD_TXT).map_err(|e| e.to_string())?;
+        match container
+            .read_file(REWARD_JSON)
+            .map_err(|e| e.to_string())?
+        {
+            Some(text) => parse_reward_json(&text),
+            None => (Graded::NoReward, None),
+        }
+    } else {
+        match container.read_file(REWARD_TXT).map_err(|e| e.to_string())? {
+            Some(text) => (parse_reward(&text), None),
+            None => (Graded::NoReward, None),
+        }
+    };
     Ok(Grading {
-        graded: match text {
-            None => Graded::NoReward,
-            Some(text) => parse_reward(&text),
-        },
+        graded,
         answer_output,
         grader_output,
         artifact_notes,
+        metrics,
     })
+}
+
+/// Reads `reward.json`: a number, or an object of finite numbers as Harbor
+/// requires. The reward is the `reward` key, else the only key, else the
+/// mean of every key.
+fn parse_reward_json(text: &str) -> (Graded, Option<Vec<(String, f64)>>) {
+    let bad = || (Graded::BadReward(text.trim().to_string()), None);
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Number(number)) => match number.as_f64() {
+            Some(reward) if reward.is_finite() => (Graded::Reward(reward), None),
+            _ => bad(),
+        },
+        Ok(serde_json::Value::Object(map)) => {
+            let mut metrics = Vec::with_capacity(map.len());
+            for (name, value) in map {
+                match value.as_f64() {
+                    Some(value) if value.is_finite() => metrics.push((name, value)),
+                    _ => return bad(),
+                }
+            }
+            let reward = match metrics.iter().find(|(name, _)| name == "reward") {
+                Some((_, reward)) => *reward,
+                None if metrics.len() == 1 => metrics[0].1,
+                None if metrics.is_empty() => return bad(),
+                None => metrics.iter().map(|(_, value)| value).sum::<f64>() / metrics.len() as f64,
+            };
+            (Graded::Reward(reward), Some(metrics))
+        }
+        _ => bad(),
+    }
 }
 
 /// Copies each artifact from the agent's container into the verifier at
@@ -680,7 +803,57 @@ mod tests {
             grader_output: String::new(),
             separate: false,
             artifact_notes: Vec::new(),
+            runs: Vec::new(),
+            metrics: None,
         }
+    }
+
+    #[test]
+    fn reward_json_uses_the_reward_key_then_the_only_key_then_the_mean() {
+        let reward = |text| parse_reward_json(text).0;
+        assert_eq!(
+            reward(r#"{"reward": 0.75, "style": 1}"#),
+            Graded::Reward(0.75)
+        );
+        assert_eq!(reward(r#"{"correctness": 1}"#), Graded::Reward(1.0));
+        assert_eq!(reward(r#"{"a": 1, "b": 0}"#), Graded::Reward(0.5));
+        assert_eq!(reward("1"), Graded::Reward(1.0));
+        assert_eq!(
+            reward(r#"{"reward": "1"}"#),
+            Graded::BadReward(r#"{"reward": "1"}"#.into())
+        );
+        assert_eq!(reward("{}"), Graded::BadReward("{}".into()));
+        assert_eq!(reward("pass"), Graded::BadReward("pass".into()));
+        assert_eq!(
+            parse_reward_json(r#"{"reward": 1, "style": 0.5}"#).1,
+            Some(vec![("reward".into(), 1.0), ("style".into(), 0.5)])
+        );
+    }
+
+    #[test]
+    fn a_check_passes_only_when_every_run_does() {
+        let mut flaky = result("nothing", Graded::Reward(1.0));
+        flaky.runs = vec![
+            Graded::Reward(0.0),
+            Graded::Reward(1.0),
+            Graded::Reward(0.0),
+        ];
+        assert!(!flaky.passed());
+        assert!(flaky.flaky());
+        assert_eq!(flaky.tally(), (2, 3));
+        assert!(
+            flaky
+                .describe()
+                .ends_with("; passed 2 of 3 runs, so the grader is flaky"),
+            "{}",
+            flaky.describe()
+        );
+
+        let mut steady = result("nothing", Graded::Reward(0.0));
+        steady.runs = vec![Graded::Reward(0.0), Graded::Reward(0.0)];
+        assert!(steady.passed());
+        assert!(!steady.flaky());
+        assert_eq!(steady.describe(), "expected 0, got 0");
     }
 
     #[test]
@@ -746,6 +919,8 @@ mod tests {
             grader_output: String::new(),
             separate: false,
             artifact_notes: Vec::new(),
+            runs: Vec::new(),
+            metrics: None,
         };
         assert!(check(Graded::Reward(0.0)).passed());
         assert!(check(Graded::Reward(0.5)).passed());

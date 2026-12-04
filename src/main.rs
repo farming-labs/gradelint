@@ -12,6 +12,7 @@ Examples:
   gradelint check ./tasks/fix-login-bug
   gradelint check ./tasks
   gradelint check ./tasks --json > gradelint.json
+  gradelint check ./tasks --runs 3
 
 Environment:
   GRADELINT_DOCKER  container CLI to run (default: docker)
@@ -41,17 +42,28 @@ enum Command {
         /// Print a JSON report (schema_version 1) instead of text.
         #[arg(long)]
         json: bool,
+
+        /// Grade each answer this many times; a check passes only when
+        /// every run does, which exposes flaky graders.
+        #[arg(long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=100))]
+        runs: u16,
     },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Check { paths, json } => run_check(&paths, json),
+        Command::Check { paths, json, runs } => run_check(
+            &paths,
+            json,
+            check::Options {
+                runs: usize::from(runs),
+            },
+        ),
     }
 }
 
-fn run_check(paths: &[PathBuf], json: bool) -> ExitCode {
+fn run_check(paths: &[PathBuf], json: bool, options: check::Options) -> ExitCode {
     let mut roots = Vec::new();
     let mut usage_errors = Vec::new();
     for path in paths {
@@ -67,7 +79,7 @@ fn run_check(paths: &[PathBuf], json: bool) -> ExitCode {
         return ExitCode::from(exit::USAGE);
     }
 
-    let reports = check::check_tasks(&roots, &Docker::from_env());
+    let reports = check::check_tasks(&roots, &Docker::from_env(), options);
     let mut outcome = Outcome::default();
     for report in &reports {
         if report.is_unchecked() {
